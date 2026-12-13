@@ -1,9 +1,8 @@
-import { capture, resolveTool, run } from "./exec";
+import { capture, captureAsync, resolveTool, run } from "./exec";
 import { die } from "./log";
 import { assignments } from "./proxy";
 
-// git 包装:禁用 hooks,指定 ssh-keygen 作为签名程序。
-// 对应旧版 common.lua 的 git/git_out。
+// git 包装:禁用 hooks,指定 ssh-keygen 作为签名程序(支持同步与异步并发)。
 
 function gitBin(): string {
     const bin = resolveTool("git");
@@ -25,25 +24,33 @@ function baseArgs(): string[] {
     return ["-c", "core.hooksPath=/dev/null", "-c", `gpg.ssh.program=${keygen}`];
 }
 
-/** 执行并把输出透传到终端;成功返回 true */
 export function git(args: readonly string[]): boolean {
     return run(gitBin(), [...baseArgs(), ...args], assignments());
 }
 
-/** 执行并捕获输出 */
-export function gitCapture(args: readonly string[]): { ok: boolean; code: number; out: string } {
+export function gitCapture(args: readonly string[]): { ok: boolean; code: number; out: string; err: string } {
     const result = capture(gitBin(), [...baseArgs(), ...args], assignments());
 
-    return { ok: result.code === 0, code: result.code, out: result.stdout };
+    return { ok: result.code === 0, code: result.code, out: result.stdout, err: result.stderr };
 }
 
-/** 捕获输出并去掉尾部空白;失败返回 undefined */
+export async function gitCaptureAsync(
+    args: readonly string[],
+    timeoutMs = 60_000,
+): Promise<{ ok: boolean; code: number; out: string; err: string }> {
+    const result = await captureAsync(gitBin(), [...baseArgs(), ...args], assignments(), timeoutMs);
+
+    return { ok: result.code === 0, code: result.code, out: result.stdout, err: result.stderr };
+}
+
 export function gitOut(args: readonly string[]): string | undefined {
     const { ok, out } = gitCapture(args);
 
-    if (!ok) {
-        return undefined;
-    }
+    return ok ? out.trimEnd() : undefined;
+}
 
-    return out.trimEnd();
+export async function gitOutAsync(args: readonly string[], timeoutMs = 60_000): Promise<string | undefined> {
+    const { ok, out } = await gitCaptureAsync(args, timeoutMs);
+
+    return ok ? out.trimEnd() : undefined;
 }

@@ -22,6 +22,7 @@ export const paths = {
     lastLog: join(HOME, ".local", "state", "omarsync", "last.log"),
     lockFile: join(HOME, ".local", "state", "omarsync", "omarsync.lock"),
     statusJson: join(HOME, ".local", "state", "omarsync", "status.json"),
+    metaCache: join(HOME, ".local", "state", "omarsync", "meta-cache.json"),
 } as const;
 
 /** 读配置项(KEY=VALUE,取最后一处出现,与旧版一致);不存在返回 undefined */

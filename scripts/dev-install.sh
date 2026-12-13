@@ -9,8 +9,15 @@ ID="io.github.lukebest.omarsync"
 DEST="$HOME/.config/omarchy/plugins/$ID"
 
 # 先构建 CLI 产物(打包成单个 dist/index.js)
-if command -v bun >/dev/null 2>&1; then
-  (cd "$ROOT/cli" && bun run build)
+BUN_BIN=$(command -v bun 2>/dev/null || true)
+if [[ -z $BUN_BIN && -x "$HOME/.bun/bin/bun" ]]; then
+  BUN_BIN="$HOME/.bun/bin/bun"
+fi
+
+if [[ -n $BUN_BIN ]]; then
+  (cd "$ROOT/cli" && "$BUN_BIN" run build)
+elif [[ -x "$ROOT/cli/node_modules/.bin/packem" ]]; then
+  (cd "$ROOT/cli" && ./node_modules/.bin/packem build && node scripts/check-bundle.mjs)
 fi
 
 mkdir -p "$DEST"
@@ -25,8 +32,6 @@ if command -v omarchy-shell >/dev/null 2>&1; then
   omarchy-shell shell rescanPlugins || true
 fi
 
-# rescanPlugins only rediscovers the plugin list; already-loaded QML stays
-# cached in the running shell. Restart so Panel/BarWidget changes show up.
 if command -v omarchy-restart-shell >/dev/null 2>&1; then
   omarchy-restart-shell || true
 fi

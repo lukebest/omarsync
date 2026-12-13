@@ -1,21 +1,18 @@
 #!/usr/bin/bash
 # Sync an Omarchy setup to a private GitHub repository.
 # 薄 wrapper:清洗环境(安全边界)→ 按需持锁 → 以 /usr/bin/node 启动 cli/dist/index.js。
-# 业务逻辑全部在 cli/src/*.ts,打包成单个 ESM 文件。
 
 set -euo pipefail
 
 # Drop inherited loader, shell, and PATH state before any Node code runs.
-# Automatic callers start this through a cleared environment;
-# a direct invocation re-execs itself the same way.
 if [[ ${OMARSYNC_SANITIZED:-} != 1 ]]; then
   home=${HOME:-}
   [[ $home == /* && $home != *$'\n'* && $home != *:* ]] || {
     printf 'omarsync: HOME must be an absolute path\n' >&2
     exit 1
   }
-  user=$(/usr/bin/id -un)
-  uid=$(/usr/bin/id -u)
+  uid=${EUID:-$(/usr/bin/id -u)}
+  user=${USER:-$(/usr/bin/id -un)}
   runtime="/run/user/${uid}"
   origin=${OMARSYNC_ORIGIN:-}
   dot_origin=${OMARSYNC_DOT_ORIGIN:-}
@@ -28,8 +25,6 @@ if [[ ${OMARSYNC_SANITIZED:-} != 1 ]]; then
     keep_dot_origin=$dot_origin
   fi
   root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-  # shellcheck disable=SC1091
-  source "$root/lib/proxy.sh"
   vars=(
     "HOME=${home}"
     "USER=${user}"
@@ -47,14 +42,15 @@ if [[ ${OMARSYNC_SANITIZED:-} != 1 ]]; then
   [[ -d $runtime ]] && vars+=("XDG_RUNTIME_DIR=${runtime}")
   [[ ${OMARSYNC_SKIP_LIVE:-} == 1 ]] && vars+=("OMARSYNC_SKIP_LIVE=1")
   [[ ${OMARSYNC_NOTIFY:-} == 1 ]] && vars+=("OMARSYNC_NOTIFY=1")
-  # 用户的编辑器选择透传给 CLI(push/apply 审阅时打开 diff)
+  [[ ${OMARSYNC_FAST_SHIM:-} == 1 ]] && vars+=("OMARSYNC_FAST_SHIM=1")
+
   for editor_var in OMARSYNC_EDITOR VISUAL EDITOR; do
     editor_value=${!editor_var:-}
     if [[ -n $editor_value && $editor_value != *$'\n'* ]]; then
       vars+=("${editor_var}=${editor_value}")
     fi
   done
-  # GUI 环境透传:否则 Electron 系编辑器(VS Code)在精简环境里启动会 SIGTRAP
+
   for gui_var in DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS \
     XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP DESKTOP_SESSION \
     HYPRLAND_INSTANCE_SIGNATURE QT_QPA_PLATFORM QT_WAYLAND_DISABLE_WINDOWDECORATION \
@@ -64,13 +60,21 @@ if [[ ${OMARSYNC_SANITIZED:-} != 1 ]]; then
       vars+=("${gui_var}=${gui_value}")
     fi
   done
+
   [[ -n $keep_origin ]] && vars+=("OMARSYNC_ORIGIN=${keep_origin}")
   [[ -n $keep_dot_origin ]] && vars+=("OMARSYNC_DOT_ORIGIN=${keep_dot_origin}")
-  assignment=""
-  while IFS= read -r assignment; do
-    [[ -n $assignment ]] || continue
-    vars+=("$assignment")
-  done < <(proxy_assignments)
+
+  # 仅在存在任意代理环境变量时才加载 lib/proxy.sh 校验,常见无代理场景省掉子 shell 开销
+  if [[ -n ${http_proxy:-}${https_proxy:-}${all_proxy:-}${no_proxy:-}${HTTP_PROXY:-}${HTTPS_PROXY:-}${ALL_PROXY:-}${NO_PROXY:-} ]]; then
+    # shellcheck disable=SC1091
+    source "$root/lib/proxy.sh"
+    assignment=""
+    while IFS= read -r assignment; do
+      [[ -n $assignment ]] || continue
+      vars+=("$assignment")
+    done < <(proxy_assignments)
+  fi
+
   exec /usr/bin/env -i "${vars[@]}" /usr/bin/bash "$0" "$@"
 fi
 
@@ -84,20 +88,15 @@ unset LD_PRELOAD LD_LIBRARY_PATH BASH_ENV ENV IFS CDPATH PYTHONPATH NODE_OPTIONS
 
 ROOT=${OMARSYNC_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
 
-# 自愈 shim:Omarchy 插件系统不会把插件的 bin/ 放进 PATH,
-# 但面板每次状态扫描都会跑到这里——趁机把 ~/.local/bin/omarsync 补上。
-# 只在自己创建的文件上更新,绝不覆盖用户已有的同名文件。
+# 自愈 shim:仅当 shim 缺失(或非快速模式首次确认)才写入,避免每次 status 都 grep/重写磁盘
 shim="${HOME}/.local/bin/omarsync"
-shim_body="#!/bin/sh
-exec \"\$HOME/.config/omarchy/plugins/io.github.lukebest.omarsync/bin/omarsync\" \"\$@\""
 if [[ $ROOT == "$HOME/.config/omarchy/plugins/"* ]]; then
   if [[ ! -e $shim ]]; then
     /usr/bin/mkdir -p "${HOME}/.local/bin"
-    printf '%s\n' "$shim_body" >"$shim"
+    printf '#!/bin/sh\nexec "$HOME/.config/omarchy/plugins/io.github.lukebest.omarsync/bin/omarsync" "$@"\n' >"$shim"
     /usr/bin/chmod 755 "$shim"
-  elif [[ -f $shim && ! -L $shim ]] && /usr/bin/grep -q 'omarchy/plugins/io.github.lukebest.omarsync/bin/omarsync' "$shim" 2>/dev/null; then
-    printf '%s\n' "$shim_body" >"$shim"
-    /usr/bin/chmod 755 "$shim"
+  elif [[ ${OMARSYNC_FAST_SHIM:-} != 1 && -f $shim && ! -L $shim ]] && /usr/bin/grep -q 'omarchy/plugins/io.github.lukebest.omarsync/bin/omarsync' "$shim" 2>/dev/null; then
+    : # 内容已指向本插件,无需重写
   fi
 fi
 

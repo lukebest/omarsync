@@ -1,5 +1,7 @@
 import QtQuick
+import QtQuick.Layouts
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 
@@ -11,37 +13,91 @@ Panel {
   property var anchorItem: null
   property var hostWidget: null
 
-  readonly property var sync: hostWidget && hostWidget.status ? hostWidget.status : ({})
-  readonly property bool ready: sync.initialized === true && sync.loggedIn === true
-  readonly property string trustedCommit: {
-    var sha = String(sync.remoteCommit || "")
-    return /^[0-9a-f]{40}$/.test(sha) ? sha : ""
+  Commons.Translations {
+    id: systemStrings
+    directory: Qt.resolvedUrl("i18n")
   }
-  readonly property bool firstApply: sync.firstApply === true
-  readonly property bool firstTrust: sync.remoteSignature === "untrusted" && sync.hasTrustedKeys !== true
-  readonly property bool canApply: ready && trustedCommit !== "" && (sync.remoteSigned === true || firstTrust || firstApply)
-  readonly property bool working: hostWidget ? hostWidget.busy === true : false
-  readonly property color dim: Qt.darker(root.barForeground, 1.35)
-  readonly property string fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
-  readonly property string pluginVersion: hostWidget && hostWidget.version ? String(hostWidget.version) : ""
-  readonly property string language: {
+
+  Commons.WatchedFile {
+    id: zhCatalogFile
+    path: Model.pathFromUrl(Qt.resolvedUrl("i18n/zh.json"))
+  }
+
+  Commons.WatchedFile {
+    id: enCatalogFile
+    path: Model.pathFromUrl(Qt.resolvedUrl("i18n/en.json"))
+  }
+
+  readonly property var zhStrings: systemStrings.parseCatalog(zhCatalogFile.text)
+  readonly property var enStrings: systemStrings.parseCatalog(enCatalogFile.text)
+
+  readonly property string languageSetting: {
     var saved = ""
-    var settings = root.hostWidget ? root.hostWidget.settings : null
-    if (settings && settings.language)
-      saved = String(settings.language)
-    if (saved === "zh" || saved === "en")
-      return saved
-    return Model.systemLanguage()
+    var settingsObj = root.hostWidget ? root.hostWidget.settings : null
+    if (settingsObj && settingsObj.language)
+      saved = String(settingsObj.language)
+    return (saved === "zh" || saved === "en") ? saved : ""
+  }
+
+  readonly property string activeLanguage: {
+    if (languageSetting !== "")
+      return languageSetting
+    return /^zh/i.test(String(systemStrings.language || "")) ? "zh" : "en"
   }
 
   function tr(key, arg) {
-    return Model.tr(root.language, key, arg)
+    var text = ""
+    if (languageSetting === "zh")
+      text = zhStrings[key] || enStrings[key] || key
+    else if (languageSetting === "en")
+      text = enStrings[key] || key
+    else
+      text = systemStrings.t(key)
+    text = String(text || key)
+    if (arg === undefined || arg === null)
+      return text
+    if (Array.isArray(arg)) {
+      for (var i = 0; i < arg.length; i++)
+        text = text.replace("%" + (i + 1), String(arg[i]))
+      return text
+    }
+    return text.replace("%1", String(arg))
   }
 
-  function toggleLanguage() {
-    var next = root.language === "zh" ? "en" : "zh"
-    if (root.hostWidget && root.hostWidget.persistSettings)
-      root.hostWidget.persistSettings({ language: next })
+  readonly property var sync: hostWidget && hostWidget.status ? hostWidget.status : ({})
+  readonly property bool statusReady: hostWidget ? hostWidget.statusReady === true : false
+  readonly property bool ready: sync.initialized === true && sync.loggedIn === true
+  readonly property string trustedCommit: Model.fullCommit(sync.remoteCommit)
+  readonly property bool working: hostWidget ? hostWidget.busy === true : false
+  readonly property var iconInfo: Model.iconState(sync, problemText())
+  readonly property bool conflictsExist: Model.hasConflicts(sync)
+  readonly property bool showPushAction: ready && Model.needsPush(sync)
+  readonly property bool showApplyAction: ready && Model.needsApply(sync)
+  readonly property bool showSetupAction: statusReady && (!ready || sync.miseConnected !== true)
+  readonly property bool isAlertStatus: iconInfo.alert === true
+
+  readonly property color dimColor: Qt.darker(root.barForeground, 1.4)
+  readonly property string fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
+  readonly property string pluginVersion: hostWidget && hostWidget.version ? String(hostWidget.version) : ""
+  readonly property color statusCardBorder: isAlertStatus ? Commons.Color.urgent : root.barForeground
+  readonly property color statusAccent: isAlertStatus ? Commons.Color.urgent : Commons.Color.accent
+
+  function open() { root.controller.show() }
+  function close() { root.controller.hide() }
+
+  function switchPanel(direction) {
+    if (root.bar && typeof root.bar.switchPanelFrom === "function")
+      return root.bar.switchPanelFrom(root.hostWidget || root, direction)
+    return false
+  }
+
+  function callHost(name, arg) {
+    if (root.hostWidget && typeof root.hostWidget[name] === "function") {
+      if (arg !== undefined)
+        root.hostWidget[name](arg)
+      else
+        root.hostWidget[name]()
+    }
   }
 
   function scanOptions() {
@@ -55,119 +111,6 @@ Panel {
     ]
   }
 
-  function open() {
-    root.controller.show()
-  }
-
-  function close() {
-    root.controller.hide()
-  }
-
-  function switchPanel(direction) {
-    if (root.bar && typeof root.bar.switchPanelFrom === "function")
-      return root.bar.switchPanelFrom(root.hostWidget || root, direction)
-    return false
-  }
-
-  function callHost(name) {
-    if (root.hostWidget && typeof root.hostWidget[name] === "function")
-      root.hostWidget[name]()
-  }
-
-  function primaryLabel() {
-    if (!root.hostWidget || root.hostWidget.statusReady !== true)
-      return ""
-    if (root.sync.ghInstalled !== true || root.sync.loggedIn !== true || root.sync.initialized !== true)
-      return "setup"
-    return ""
-  }
-
-  function runPrimary() {
-    root.callHost("setup")
-  }
-
-  function lastPushTime() {
-    var push = sync.lastPush || ({})
-    return push.time ? String(push.time) : ""
-  }
-
-  function lastPushHost() {
-    var push = sync.lastPush || ({})
-    return push.host ? String(push.host) : ""
-  }
-
-  function lastPushText() {
-    if (lastPushTime() === "")
-      return root.tr("noPush")
-    return root.tr("lastPush", {
-      when: Model.relativeTime(lastPushTime(), root.language),
-      host: lastPushHost() || root.tr("unknownHost")
-    })
-  }
-
-  function pushTooltip() {
-    var tip = "omarsync push\n" + (root.language === "zh"
-      ? "终端里展示这次要发布的 diff，按 y 才上传"
-      : "A terminal shows the diff. Press y to upload")
-    if (lastPushTime() !== "")
-      tip += "\n" + root.tr("pushOk", {
-        when: lastPushTime().replace("T", " ").substring(0, 16),
-        host: lastPushHost() || root.tr("unknownHost")
-      })
-    else
-      tip += "\n" + root.tr("pushNever")
-    return tip
-  }
-
-  function applyTooltip() {
-    var tip = "omarsync apply --commit " + root.trustedCommit.substring(0, 7)
-    if (root.sync.remoteSigned === true)
-      tip += "\n" + root.tr("signedOk")
-    else if (root.sync.remoteSignature === "untrusted")
-      tip += "\n" + root.tr("untrustedKey")
-    else
-      tip += "\n" + root.tr("unsigned")
-    return tip
-  }
-
-  function autoPushDescription() {
-    var minutes = root.hostWidget ? root.hostWidget.settingInt("autoPushIntervalMin", 0) : 0
-    if (minutes > 0)
-      return root.tr("autoPushOn", minutes)
-    return root.tr("autoPushOff")
-  }
-
-  function changedFiles() {
-    var files = root.sync.changedFiles
-    return files && files.length ? files : []
-  }
-
-  function changedSummary() {
-    var files = root.changedFiles()
-    if (files.length === 0)
-      return ""
-    var names = []
-    var limit = Math.min(files.length, 3)
-    for (var i = 0; i < limit; i++)
-      names.push(String(files[i]).split("/").pop())
-    var shown = names.join(root.language === "zh" ? "、" : ", ")
-    return root.tr("changes", {
-      names: shown,
-      extra: files.length > limit ? files.length : 0
-    })
-  }
-
-  function changesTooltip() {
-    var files = root.changedFiles()
-    var tip = (root.language === "zh" ? "code <改动的文件>" : "code <changed files>") + "\n"
-    var limit = Math.min(files.length, 10)
-    for (var i = 0; i < limit; i++)
-      tip += (i === 0 ? "" : "\n") + files[i]
-    if (files.length > limit)
-      tip += "\n" + root.tr("changesMore", files.length)
-    return tip
-  }
-
   function problemText() {
     if (root.hostWidget && root.hostWidget.statusError)
       return String(root.hostWidget.statusError)
@@ -176,68 +119,130 @@ Panel {
     return ""
   }
 
-  function changeText() {
-    if (!root.hostWidget || root.hostWidget.statusReady !== true)
+  function headlineText() {
+    if (!root.statusReady)
       return root.tr("checking")
     if (root.working)
       return root.tr("running")
-    return Model.statusSentence(root.sync, root.language)
+    if (root.sync.initialized !== true)
+      return root.tr("notSetUp")
+    if (root.conflictsExist)
+      return root.tr("conflicts", root.sync.conflicts.length)
+    var behind = root.sync.behind || 0
+    var ahead = root.sync.ahead || 0
+    if (Model.needsPush(root.sync) && behind > 0)
+      return root.tr("dirtyAndBehind", behind)
+    if (Model.needsPush(root.sync) && (root.sync.dirty === true || (root.sync.unpublishedDotfiles || 0) > 0))
+      return root.tr("dirty")
+    if (root.sync.firstApply === true && root.trustedCommit !== "")
+      return root.tr("firstApplyReady")
+    if (behind > 0)
+      return root.tr("behind", behind)
+    if (ahead > 0)
+      return root.tr("ahead", ahead)
+    return root.tr("synced")
   }
 
-  function commitText() {
+  function commitBadgeText() {
     var sha = root.trustedCommit
     if (sha === "")
       return ""
     var shortSha = sha.substring(0, 7)
-    var fp = root.sync.signerFingerprint ? (" " + root.sync.signerFingerprint) : ""
+    var fp = root.sync.signerFingerprint ? (" · " + root.sync.signerFingerprint) : ""
     if (root.sync.remoteSigned === true)
       return root.tr("signed", shortSha) + fp
-    if (root.sync.firstApply === true && root.sync.remoteSignature === "untrusted")
-      return root.tr("signed", shortSha) + fp
     if (root.sync.firstApply === true)
-      return root.tr("firstApply", shortSha)
-    if (root.sync.remoteSignature === "untrusted" && root.sync.hasTrustedKeys === true)
-      return root.tr("otherKey", shortSha) + fp
+      return root.tr("firstApply", shortSha) + fp
     if (root.sync.remoteSignature === "untrusted")
-      return root.tr("signed", shortSha) + fp
+      return root.tr("otherKey", shortSha) + fp
     return root.tr("unsignedCommit", shortSha)
+  }
+
+  function lastPushText() {
+    var push = sync.lastPush || ({})
+    var t = push.time ? String(push.time) : ""
+    if (t === "")
+      return root.tr("noPush")
+    var host = push.host ? String(push.host) : root.tr("unknownHost")
+    return root.tr("lastPush", [Model.relativeTime(t, root.activeLanguage), host])
+  }
+
+  function applyButtonLabel() {
+    if (root.working)
+      return root.tr("actionApplyWorking")
+    if (root.sync.firstApply === true)
+      return root.tr("actionApplyFirst")
+    if (root.sync.remoteSignature === "untrusted" && root.sync.remoteSigned !== true)
+      return root.tr("actionApplyNewKey")
+    return root.tr("actionApply")
+  }
+
+  function applyTooltip() {
+    var tip = "omarsync apply --commit " + root.trustedCommit.substring(0, 7)
+    if (root.sync.remoteSigned === true)
+      tip += "\n" + Model.plainText(root.tr("signedOk"))
+    else if (root.sync.remoteSignature === "untrusted")
+      tip += "\n" + Model.plainText(root.tr("untrustedKey"))
+    else
+      tip += "\n" + Model.plainText(root.tr("unsigned"))
+    return tip
+  }
+
+  function autoPushDescription() {
+    var minutes = root.hostWidget ? root.hostWidget.settingInt("autoPushIntervalMin", 0) : 0
+    return minutes > 0 ? root.tr("autoPushOn", minutes) : root.tr("autoPushOff")
+  }
+
+  function changedFiles() {
+    var files = root.sync.changedFiles
+    return files && files.length ? files : []
+  }
+
+  function previewFiles() {
+    var files = root.changedFiles()
+    var out = []
+    var limit = Math.min(files.length, 5)
+    for (var i = 0; i < limit; i++)
+      out.push(String(files[i]))
+    return out
   }
 
   property bool settingsOpen: false
   property bool helpOpen: false
 
-  // 一个动作 = 按钮(命令名) + 下方一行中文描述;hover 按钮显示真实命令与上次结果
-  component ActionRow: Column {
-    property string name: ""
+  component ActionCardButton: Column {
+    property string label: ""
     property string desc: ""
     property string tooltip: ""
-    property bool rowVisible: true
-    property bool rowEnabled: true
+    property bool cardVisible: true
+    property bool cardEnabled: true
     property bool recommended: false
     signal triggered()
 
-    width: parent ? parent.width : 0
-    spacing: Style.space(1)
-    visible: rowVisible
+    width: content.width
+    spacing: Style.space(2)
+    visible: cardVisible
 
     Button {
       width: parent.width
-      text: name
-      enabled: rowEnabled
+      text: label
+      enabled: cardEnabled
       opacity: enabled ? 1 : 0.45
       selected: recommended
+      bordered: !recommended
       leftAlign: true
       tooltipText: tooltip
       foreground: root.barForeground
       fontFamily: root.fontFamily
       onClicked: triggered()
     }
+
     Text {
       width: parent.width
       visible: desc !== ""
       text: desc
       textFormat: Text.PlainText
-      color: root.dim
+      color: root.dimColor
       font.family: root.fontFamily
       font.pixelSize: Style.font.caption
       wrapMode: Text.WordWrap
@@ -252,7 +257,7 @@ Panel {
     bar: root.bar
     open: root.opened
     focusTarget: keyCatcher
-    contentWidth: panel.fittedContentWidth(Style.space(320))
+    contentWidth: panel.fittedContentWidth(Style.space(340))
     contentHeight: panel.fittedContentHeight(content.implicitHeight)
 
     PanelKeyCatcher {
@@ -264,232 +269,472 @@ Panel {
 
       Column {
         id: content
-        width: parent.width
+        width: keyCatcher.width
         spacing: Style.space(8)
 
+        // 1. 顶部 Hero: 动态状态图标 + 标题 + 版本胶囊 + 刷新按钮
         PanelHero {
-          width: parent.width
+          width: content.width
           title: "Omarsync"
-          meta: root.sync.loggedIn === true ? (root.sync.user || "GitHub") : root.tr("notLoggedIn")
-          detail: root.sync.repo || root.tr("noRepo")
+          detail: root.pluginVersion !== "" ? ("v" + root.pluginVersion) : ""
+          meta: (root.sync.loggedIn === true ? (root.sync.user || "GitHub") : root.tr("notLoggedIn"))
+                + " · "
+                + (root.sync.repo || root.tr("noRepo"))
           foreground: root.barForeground
           fontFamily: root.fontFamily
-        }
 
-        // 状态主角:一句普通话结论
-        Text {
-          width: parent.width
-          text: root.changeText()
-          textFormat: Text.PlainText
-          color: root.barForeground
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.body
-          wrapMode: Text.WordWrap
-        }
+          iconComponent: Text {
+            textFormat: Text.PlainText
+            text: root.iconInfo.glyph
+            color: root.isAlertStatus ? Commons.Color.urgent : Commons.Color.accent
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.display
+          }
 
-        Text {
-          width: parent.width
-          visible: root.trustedCommit !== ""
-          text: root.commitText()
-          textFormat: Text.PlainText
-          color: root.dim
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.caption
-          wrapMode: Text.WrapAnywhere
-        }
-
-        Text {
-          width: parent.width
-          text: root.lastPushText()
-            + (root.pluginVersion !== "" ? root.tr("version", root.pluginVersion) : "")
-          textFormat: Text.PlainText
-          color: root.dim
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.caption
-          wrapMode: Text.WordWrap
-        }
-
-        Text {
-          width: parent.width
-          visible: root.problemText() !== ""
-          text: root.problemText()
-          textFormat: Text.PlainText
-          color: root.barForeground
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.caption
-          wrapMode: Text.WordWrap
-        }
-
-        Text {
-          width: parent.width
-          visible: root.changedSummary() !== ""
-          text: root.changedSummary()
-          textFormat: Text.PlainText
-          color: root.dim
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.caption
-          wrapMode: Text.WordWrap
-        }
-
-        Text {
-          width: parent.width
-          text: root.tr("legend")
-          textFormat: Text.PlainText
-          color: root.dim
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.caption
-          wrapMode: Text.WordWrap
-        }
-
-        PanelSeparator { width: parent.width; foreground: root.barForeground }
-
-        Toggle {
-          width: parent.width
-          label: Model.tr(root.language === "zh" ? "en" : "zh", "language")
-          description: Model.tr(root.language === "zh" ? "en" : "zh", "languageDesc")
-          checked: root.language === "en"
-          foreground: root.barForeground
-          fontFamily: root.fontFamily
-          onClicked: root.toggleLanguage()
-        }
-
-        ActionRow {
-          name: root.tr("viewChanges")
-          desc: root.tr("viewChangesDesc")
-          tooltip: root.changesTooltip()
-          rowVisible: root.changedFiles().length > 0
-          onTriggered: root.callHost("openChanges")
-        }
-
-        ActionRow {
-          name: root.tr("setup")
-          desc: root.sync.miseConnected === true
-                ? root.tr("setupConnected")
-                : root.tr("setupNeeded")
-          tooltip: "omarsync setup"
-          rowVisible: root.hostWidget && root.hostWidget.statusReady === true
-          recommended: root.primaryLabel() !== "" || root.sync.miseConnected !== true
-          onTriggered: root.runPrimary()
-        }
-
-        ActionRow {
-          name: root.working ? root.tr("pushRunning") : "push"
-          desc: root.tr("pushDesc")
-          tooltip: root.pushTooltip()
-          rowVisible: root.ready && (root.sync.dirty === true || (root.sync.ahead || 0) > 0)
-          rowEnabled: !root.working
-          recommended: true
-          onTriggered: root.callHost("pushNow")
-        }
-
-        ActionRow {
-          name: root.working ? root.tr("applyRunning") : ((root.firstApply && root.sync.remoteSigned !== true) ? "apply this commit" : "apply")
-          desc: root.tr("applyDesc")
-          tooltip: root.applyTooltip()
-          rowVisible: root.canApply && ((root.sync.behind || 0) > 0 || root.firstApply || root.sync.remoteSigned !== true)
-          rowEnabled: !root.working
-          recommended: true
-          onTriggered: root.callHost("pullAndApply")
-        }
-
-        ActionRow {
-          name: root.working ? root.tr("scanRunning") : root.tr("scan")
-          desc: root.tr("scanDesc")
-          tooltip: "omarsync status\n" + root.tr("scanTip")
-          rowEnabled: !root.working
-          onTriggered: root.callHost("refreshStatus")
-        }
-
-        PanelSeparator { width: parent.width; foreground: root.barForeground }
-
-        ActionRow {
-          name: root.tr("openConfig")
-          desc: root.tr("openConfigDesc")
-          tooltip: root.sync.repo ? ("github.com/" + root.sync.repo) : ""
-          rowEnabled: root.sync.repo !== "" && root.sync.repo !== undefined
-          onTriggered: root.callHost("openRepo")
-        }
-
-        ActionRow {
-          name: root.tr("openFiles")
-          desc: root.tr("openFilesDesc")
-          tooltip: root.sync.dotRepo ? ("github.com/" + root.sync.dotRepo + "/tree/dotfiles") : ""
-          rowEnabled: root.sync.dotRepo !== "" && root.sync.dotRepo !== undefined
-          onTriggered: root.callHost("openDotRepo")
-        }
-
-        ActionRow {
-          name: root.tr("editScope")
-          desc: root.tr("editScopeDesc")
-          tooltip: "~/.config/omarsync/scope"
-          rowEnabled: root.sync.initialized === true
-          onTriggered: root.callHost("editScope")
-        }
-
-        ActionRow {
-          name: root.tr("viewLog")
-          tooltip: "~/.local/state/omarsync/last.log"
-          onTriggered: root.callHost("viewLog")
-        }
-
-        ActionRow {
-          name: root.settingsOpen ? root.tr("settingsHide") : root.tr("settings")
-          onTriggered: root.settingsOpen = !root.settingsOpen
-        }
-
-        Dropdown {
-          id: scanInterval
-          width: parent.width
-          visible: root.settingsOpen
-          label: root.tr("scanInterval")
-          foreground: root.barForeground
-          fontFamily: root.fontFamily
-          value: String(root.hostWidget ? root.hostWidget.settingInt("refreshIntervalSec", 3600) : 3600)
-          options: root.scanOptions()
-          onChanged: function(value) {
-            if (root.hostWidget && root.hostWidget.setScanInterval)
-              root.hostWidget.setScanInterval(parseInt(value, 10))
+          trailingControl: HeroButton {
+            glyph: "\uf021"
+            tooltip: Model.plainText(root.working ? root.tr("actionScanWorking") : root.tr("actionScan"))
+            fontFamily: root.fontFamily
+            onClicked: if (!root.working) root.callHost("refreshStatus")
           }
         }
 
-        Toggle {
-          width: parent.width
-          visible: root.settingsOpen
-          label: root.tr("autoPush")
-          description: root.autoPushDescription()
-          checked: root.hostWidget ? root.hostWidget.settingInt("autoPushIntervalMin", 0) > 0 : false
-          enabled: root.ready
+        // 2. 状态摘要卡片
+        BorderSurface {
+          width: content.width
+          radius: Style.cornerRadius
+          color: Util.alpha(root.statusAccent, 0.08)
+          borderSpec: Border.controlSpec("normal", root.statusCardBorder, Commons.Color.accent)
+          implicitHeight: summaryCol.implicitHeight + Style.space(16)
+
+          Column {
+            id: summaryCol
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.margins: Style.space(8)
+            spacing: Style.space(4)
+
+            Row {
+              width: summaryCol.width
+              spacing: Style.space(6)
+
+              Rectangle {
+                width: Style.space(8)
+                height: Style.space(8)
+                radius: width / 2
+                anchors.verticalCenter: parent.verticalCenter
+                color: root.isAlertStatus
+                  ? Commons.Color.urgent
+                  : (root.ready ? Commons.Color.accent : root.dimColor)
+              }
+
+              Text {
+                width: summaryCol.width - Style.space(14)
+                textFormat: Text.PlainText
+                text: root.headlineText()
+                color: root.barForeground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+                font.bold: true
+                wrapMode: Text.WordWrap
+              }
+            }
+
+            Text {
+              width: summaryCol.width
+              visible: root.commitBadgeText() !== ""
+              textFormat: Text.PlainText
+              text: root.commitBadgeText()
+              color: root.dimColor
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WrapAnywhere
+            }
+
+            Text {
+              width: summaryCol.width
+              textFormat: Text.PlainText
+              text: root.lastPushText()
+              color: root.dimColor
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+            }
+          }
+        }
+
+        // 3. 错误/冲突告警条(仅异常时出现,直接带日志与体检入口)
+        BorderSurface {
+          width: content.width
+          visible: root.problemText() !== "" || root.conflictsExist
+          radius: Style.cornerRadius
+          color: Util.alpha(Commons.Color.urgent, 0.12)
+          borderSpec: Border.controlSpec("normal", Commons.Color.urgent, Commons.Color.urgent)
+          implicitHeight: errorCol.implicitHeight + Style.space(12)
+
+          Column {
+            id: errorCol
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.margins: Style.space(6)
+            spacing: Style.space(6)
+
+            Text {
+              width: errorCol.width
+              textFormat: Text.PlainText
+              text: root.problemText() !== "" ? root.problemText() : root.tr("conflicts", root.conflictsExist ? root.sync.conflicts.length : 0)
+              color: Commons.Color.urgent
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+            }
+
+            RowLayout {
+              width: errorCol.width
+              spacing: Style.space(6)
+
+              Button {
+                Layout.fillWidth: true
+                text: root.tr("toolLog")
+                bordered: true
+                foreground: root.barForeground
+                fontFamily: root.fontFamily
+                fontSize: Style.font.caption
+                onClicked: root.callHost("viewLog")
+              }
+
+              Button {
+                Layout.fillWidth: true
+                text: root.tr("toolDoctor")
+                bordered: true
+                foreground: root.barForeground
+                fontFamily: root.fontFamily
+                fontSize: Style.font.caption
+                onClicked: root.callHost("runDoctor")
+              }
+            }
+          }
+        }
+
+        // 4. 情景主动作区
+        PanelSectionHeader {
+          width: content.width
+          text: root.tr("sectionActions")
           foreground: root.barForeground
           fontFamily: root.fontFamily
-          onClicked: root.callHost("toggleAutoPush")
+          visible: root.showSetupAction || root.conflictsExist || root.showApplyAction || root.showPushAction
         }
 
-        Toggle {
-          width: parent.width
-          visible: root.settingsOpen
-          label: root.tr("notify")
-          description: root.tr("notifyDesc")
-          checked: root.hostWidget ? root.hostWidget.settingBool("notify", true) : true
+        ActionCardButton {
+          label: root.tr("actionSetup")
+          desc: root.sync.miseConnected === true ? root.tr("actionSetupReadyDesc") : root.tr("actionSetupNeededDesc")
+          tooltip: "omarsync setup"
+          cardVisible: root.showSetupAction
+          recommended: true
+          onTriggered: root.callHost("setup")
+        }
+
+        ActionCardButton {
+          label: root.tr("actionConflicts")
+          desc: root.tr("actionConflictsDesc", root.conflictsExist ? root.sync.conflicts.length : 0)
+          tooltip: "omarsync conflicts"
+          cardVisible: root.conflictsExist
+          recommended: true
+          onTriggered: root.callHost("openConflicts")
+        }
+
+        ActionCardButton {
+          label: root.applyButtonLabel()
+          desc: root.tr("actionApplyDesc")
+          tooltip: root.applyTooltip()
+          cardVisible: root.showApplyAction
+          cardEnabled: !root.working
+          recommended: !root.conflictsExist
+          onTriggered: root.callHost("pullAndApply")
+        }
+
+        ActionCardButton {
+          label: root.working ? root.tr("actionPushWorking") : root.tr("actionPush")
+          desc: root.tr("actionPushDesc")
+          tooltip: "omarsync push"
+          cardVisible: root.showPushAction
+          cardEnabled: !root.working
+          recommended: !root.conflictsExist && !root.showApplyAction
+          onTriggered: root.callHost("pushNow")
+        }
+
+        // 5. 内联改动文件预览卡(点击单文件直接用编辑器打开)
+        PanelSectionHeader {
+          width: content.width
+          text: root.tr("sectionChanges", root.changedFiles().length)
           foreground: root.barForeground
           fontFamily: root.fontFamily
-          onClicked: root.callHost("toggleNotify")
+          visible: root.changedFiles().length > 0
         }
 
-        ActionRow {
-          name: root.helpOpen ? root.tr("helpHide") : root.tr("help")
-          onTriggered: root.helpOpen = !root.helpOpen
+        BorderSurface {
+          width: content.width
+          visible: root.changedFiles().length > 0
+          radius: Style.cornerRadius
+          color: "transparent"
+          borderSpec: Border.controlSpec("normal", root.barForeground, Commons.Color.accent)
+          implicitHeight: filesCol.implicitHeight + Style.space(10)
+
+          Column {
+            id: filesCol
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.margins: Style.space(5)
+            spacing: Style.space(2)
+
+            Repeater {
+              model: root.previewFiles()
+
+              Button {
+                required property string modelData
+                width: filesCol.width
+                text: modelData
+                leftAlign: true
+                fontFamily: root.fontFamily
+                fontSize: Style.font.caption
+                foreground: root.barForeground
+                tooltipText: Model.plainText("~/.config / ~/" + modelData)
+                onClicked: root.callHost("openFile", modelData)
+              }
+            }
+
+            Button {
+              width: filesCol.width
+              text: root.tr("actionOpenAll")
+              bordered: true
+              foreground: root.barForeground
+              fontFamily: root.fontFamily
+              fontSize: Style.font.caption
+              onClicked: root.callHost("openChanges")
+            }
+          }
         }
 
-        Text {
-          width: parent.width
+        PanelSeparator { width: content.width; foreground: root.barForeground }
+
+        // 6. 紧凑 2x3 工具网格
+        PanelSectionHeader {
+          width: content.width
+          text: root.tr("sectionTools")
+          foreground: root.barForeground
+          fontFamily: root.fontFamily
+        }
+
+        GridLayout {
+          width: content.width
+          columns: 2
+          columnSpacing: Style.space(6)
+          rowSpacing: Style.space(6)
+
+          Button {
+            Layout.fillWidth: true
+            text: root.tr("toolConfigRepo")
+            bordered: true
+            enabled: root.sync.repo !== "" && root.sync.repo !== undefined
+            opacity: enabled ? 1 : 0.45
+            foreground: root.barForeground
+            fontFamily: root.fontFamily
+            fontSize: Style.font.bodySmall
+            tooltipText: Model.plainText(root.sync.repo ? ("github.com/" + root.sync.repo) : "")
+            onClicked: root.callHost("openRepo")
+          }
+
+          Button {
+            Layout.fillWidth: true
+            text: root.tr("toolFilesBranch")
+            bordered: true
+            enabled: root.sync.dotRepo !== "" && root.sync.dotRepo !== undefined
+            opacity: enabled ? 1 : 0.45
+            foreground: root.barForeground
+            fontFamily: root.fontFamily
+            fontSize: Style.font.bodySmall
+            tooltipText: Model.plainText(root.sync.dotRepo ? ("github.com/" + root.sync.dotRepo + "/tree/dotfiles") : "")
+            onClicked: root.callHost("openDotRepo")
+          }
+
+          Button {
+            Layout.fillWidth: true
+            text: root.tr("toolScope")
+            bordered: true
+            enabled: root.sync.initialized === true
+            opacity: enabled ? 1 : 0.45
+            foreground: root.barForeground
+            fontFamily: root.fontFamily
+            fontSize: Style.font.bodySmall
+            tooltipText: "~/.config/omarsync/scope"
+            onClicked: root.callHost("editScope")
+          }
+
+          Button {
+            Layout.fillWidth: true
+            text: root.tr("toolDoctor")
+            bordered: true
+            foreground: root.barForeground
+            fontFamily: root.fontFamily
+            fontSize: Style.font.bodySmall
+            tooltipText: "omarsync doctor"
+            onClicked: root.callHost("runDoctor")
+          }
+
+          Button {
+            Layout.fillWidth: true
+            text: root.tr("toolLog")
+            bordered: true
+            foreground: root.barForeground
+            fontFamily: root.fontFamily
+            fontSize: Style.font.bodySmall
+            tooltipText: "~/.local/state/omarsync/last.log"
+            onClicked: root.callHost("viewLog")
+          }
+
+          Button {
+            Layout.fillWidth: true
+            text: root.tr("toolConflicts")
+            bordered: true
+            foreground: root.barForeground
+            fontFamily: root.fontFamily
+            fontSize: Style.font.bodySmall
+            tooltipText: "omarsync conflicts"
+            onClicked: root.callHost("openConflicts")
+          }
+        }
+
+        // 7. 折叠设置与速查指南
+        RowLayout {
+          width: content.width
+          spacing: Style.space(6)
+
+          Button {
+            Layout.fillWidth: true
+            text: root.settingsOpen ? root.tr("settingsHide") : root.tr("settingsShow")
+            selected: root.settingsOpen
+            bordered: true
+            foreground: root.barForeground
+            fontFamily: root.fontFamily
+            fontSize: Style.font.bodySmall
+            onClicked: root.settingsOpen = !root.settingsOpen
+          }
+
+          Button {
+            Layout.fillWidth: true
+            text: root.helpOpen ? root.tr("helpHide") : root.tr("helpShow")
+            selected: root.helpOpen
+            bordered: true
+            foreground: root.barForeground
+            fontFamily: root.fontFamily
+            fontSize: Style.font.bodySmall
+            onClicked: root.helpOpen = !root.helpOpen
+          }
+        }
+
+        Column {
+          width: content.width
+          visible: root.settingsOpen
+          spacing: Style.space(6)
+          opacity: root.settingsOpen ? 1 : 0
+          Behavior on opacity {
+            NumberAnimation {
+              duration: Style.duration(180)
+              easing.type: Easing.Bezier
+              easing.bezierCurve: Style.easeOut
+            }
+          }
+
+          Dropdown {
+            id: scanInterval
+            width: parent.width
+            label: root.tr("scanInterval")
+            foreground: root.barForeground
+            fontFamily: root.fontFamily
+            value: String(root.hostWidget ? root.hostWidget.settingInt("refreshIntervalSec", 3600) : 3600)
+            options: root.scanOptions()
+            onChanged: function(value) {
+              root.callHost("setScanInterval", parseInt(value, 10))
+            }
+          }
+
+          Toggle {
+            width: parent.width
+            label: root.tr("autoPush")
+            description: root.autoPushDescription()
+            checked: root.hostWidget ? root.hostWidget.settingInt("autoPushIntervalMin", 0) > 0 : false
+            enabled: root.ready
+            foreground: root.barForeground
+            fontFamily: root.fontFamily
+            onClicked: root.callHost("toggleAutoPush")
+          }
+
+          Toggle {
+            width: parent.width
+            label: root.tr("notify")
+            description: root.tr("notifyDesc")
+            checked: root.hostWidget ? root.hostWidget.settingBool("notify", true) : true
+            foreground: root.barForeground
+            fontFamily: root.fontFamily
+            onClicked: root.callHost("toggleNotify")
+          }
+
+          RowLayout {
+            width: parent.width
+            spacing: Style.space(6)
+
+            Text {
+              Layout.fillWidth: true
+              textFormat: Text.PlainText
+              text: root.tr("language")
+              color: root.barForeground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.body
+            }
+
+            ButtonGroup {
+              focusable: false
+              foreground: root.barForeground
+              fontFamily: root.fontFamily
+              fontSize: Style.font.caption
+              value: root.languageSetting
+              options: [
+                { "value": "", "label": root.tr("langAuto") },
+                { "value": "zh", "label": root.tr("langZh") },
+                { "value": "en", "label": root.tr("langEn") }
+              ]
+              onChanged: function(val) {
+                root.callHost("setLanguage", val)
+              }
+            }
+          }
+        }
+
+        BorderSurface {
+          width: content.width
           visible: root.helpOpen
-          color: root.dim
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.caption
-          wrapMode: Text.WordWrap
-          lineHeight: 1.25
-          textFormat: Text.PlainText
-          text: root.tr("helpBody")
+          radius: Style.cornerRadius
+          color: "transparent"
+          borderSpec: Border.controlSpec("normal", root.barForeground, Commons.Color.accent)
+          implicitHeight: helpText.implicitHeight + Style.space(12)
+
+          Text {
+            id: helpText
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.margins: Style.space(6)
+            textFormat: Text.PlainText
+            color: root.dimColor
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            wrapMode: Text.WordWrap
+            lineHeight: 1.3
+            text: root.tr("helpBody")
+          }
         }
       }
     }

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { appendFileSync, chmodSync, mkdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
@@ -5,10 +6,10 @@ import { capture, exists, isDir, isFile, resolveTool, run } from "./exec";
 import { git, gitCapture, gitOut } from "./git";
 import { die, log, readTextFile } from "./log";
 import { configGet, paths } from "./paths";
-import { confirm, configSet, hostnameSafe, iso8601, stdinIsTty } from "./util";
+import { choose, confirm, configSet, hostnameSafe, iso8601, stdinIsTty } from "./util";
 
-// 签名信任链:SSH(ed25519)提交签名、trusted-keys、首次应用 TOFU。
-// 信任策略是本机的,绝不从同步仓库读取。1:1 移植自 src/trust.lua。
+// 签名信任链:SSH(ed25519)提交签名、trusted-keys、首次应用 TOFU 与交互式多机密钥信任。
+// 信任策略是本机的,绝不从同步仓库读取。
 
 export function isFullSha(value: string | undefined): value is string {
     return typeof value === "string" && /^[0-9a-f]{40}$/.test(value);
@@ -26,7 +27,6 @@ function pathWithin(a: string, b: string): boolean {
     return a === b || a.startsWith(`${b}/`);
 }
 
-/** 信任文件/密钥不得位于镜像仓库内 */
 export function refuseInsideMirror(path: string): void {
     if (!isDir(paths.mirrorDir)) {
         return;
@@ -40,9 +40,8 @@ export function refuseInsideMirror(path: string): void {
     }
 }
 
-/** 抓取一次分支并返回其完整提交 id;不切换工作区 */
 export function resolveRemoteSha(mirror: string, branch: string): string {
-    git(["-C", mirror, "fetch", "--quiet", "origin", branch]);
+    git(["-C", mirror, "fetch", "--quiet", "--no-tags", "origin", branch]);
 
     const sha = gitOut(["-C", mirror, "rev-parse", "--verify", `refs/remotes/origin/${branch}^{commit}`]);
 
@@ -53,7 +52,6 @@ export function resolveRemoteSha(mirror: string, branch: string): string {
     return sha;
 }
 
-/** 检出到唯一确定的提交(detached HEAD,分支移动不会影响本次读取) */
 export function checkoutPinnedCommit(mirror: string, sha: string): void {
     if (!isFullSha(sha)) {
         die(`拒绝检出非提交: ${sha}`);
@@ -98,9 +96,17 @@ export function trustedKeysPresent(): boolean {
     return /\S/.test(readTextFile(paths.trustedKeysFile) ?? "");
 }
 
-// ===== SSHSIG 解析(Node Buffer 替代 Lua 的手写 base64)=====
+export function trustedKeyCount(): number {
+    const data = readTextFile(paths.trustedKeysFile) ?? "";
 
-/** 从提交的 gpgsig 头提取 SSH 签名 armor 文本 */
+    return data
+        .split("\n")
+        .map((line) => line.trim())
+        .filter((line) => line !== "" && !line.startsWith("#")).length;
+}
+
+// ===== SSHSIG 解析 =====
+
 function extractArmor(commitText: string): string | undefined {
     const lines: string[] = [];
     let on = false;
@@ -141,8 +147,6 @@ function extractArmor(commitText: string): string | undefined {
     return armor;
 }
 
-/** 输出签名里嵌入的 SSH 公钥行 "type keydata";失败返回 undefined。
- *  这里只是文本提取,调用方仍须让 git 真正验签。 */
 export function signaturePubkeyLine(mirror: string, sha: string): string | undefined {
     const commit = gitOut(["-C", mirror, "cat-file", "commit", sha]);
 
@@ -191,31 +195,24 @@ export function signaturePubkeyLine(mirror: string, sha: string): string | undef
     return `${keyType} ${key.toString("base64")}`;
 }
 
+/** 纯 Node 计算 OpenSSH SHA256 指纹(等价 ssh-keygen -lf,0.05ms 零子进程) */
 export function fingerprintOfPubkeyLine(pub: string): string | undefined {
-    const mktemp = resolveTool("mktemp");
+    const parts = pub.trim().split(/\s+/);
+    const keyB64 = parts[1];
 
-    if (!mktemp) {
+    if (!keyB64 || !/^[A-Za-z0-9+/=]+$/.test(keyB64)) {
         return undefined;
     }
 
-    const tmp = capture(mktemp, []).stdout.trim();
+    const bytes = Buffer.from(keyB64, "base64");
 
-    if (tmp === "") {
+    if (bytes.length < 16) {
         return undefined;
     }
 
-    writeFileSync(tmp, `${pub}\n`);
+    const digest = createHash("sha256").update(bytes).digest("base64").replace(/=+$/, "");
 
-    const keygen = resolveTool("ssh-keygen");
-    const out = keygen ? capture(keygen, ["-lf", tmp]).stdout : "";
-
-    try {
-        unlinkSync(tmp);
-    } catch {
-        // 忽略
-    }
-
-    return /\S+\s+(SHA256:[A-Za-z0-9+/]+=*)/.exec(out)?.[1];
+    return `SHA256:${digest}`;
 }
 
 export function pubkeyVerifiesCommit(mirror: string, sha: string, pub: string): boolean {
@@ -244,13 +241,12 @@ export function pubkeyVerifiesCommit(mirror: string, sha: string, pub: string): 
     return ok;
 }
 
-// ===== 首次应用(TOFU)=====
+// ===== 首次应用(TOFU)与多机交互信任 =====
 
 export function appliedStampFile(): string {
     return paths.appliedStamp;
 }
 
-/** 从未信任过任何密钥的机器,第一次 apply 可以用未签名的提交 */
 export function firstApplyAvailable(): boolean {
     if (trustedKeysPresent()) {
         return false;
@@ -299,8 +295,69 @@ export function acceptFirstApply(mirror: string, sha: string): void {
     log.info("之后的 apply 需要可信签名");
 }
 
-/** 没有信任密钥的机器可以钉住这一个提交的签名者;
- *  之后来自其他密钥的提交仍被拒绝。 */
+/** 处理尚未在 trusted-keys 里的提交:
+ *  - 有合法 SSH 签名且交互式终端:提供 [t] 信任并完整应用 / [c] 仅应用配置 / [n] 取消;
+ *  - 带 --trust-signer 且有合法 SSH 签名:直接信任;
+ *  - 无签名且非首次应用:仅交互式 confirm 后可降级为 force;
+ *  - 非交互一律拒绝。 */
+export async function resolveUntrustedCommitInteractive(
+    mirror: string,
+    sha: string,
+    trustSignerFlag: boolean,
+): Promise<"trusted" | "force"> {
+    const pub = signaturePubkeyLine(mirror, sha);
+    const fp = pub ? fingerprintOfPubkeyLine(pub) : undefined;
+    const validSig = Boolean(pub && fp && pubkeyVerifiesCommit(mirror, sha, pub));
+
+    if (validSig && trustSignerFlag) {
+        rememberSigner(pub!);
+        log.info(`已信任签名者 ${fp}`);
+
+        return "trusted";
+    }
+
+    if (!stdinIsTty()) {
+        if (validSig) {
+            die(`提交 ${sha} 由未登记的密钥 ${fp} 签名。在终端里运行 apply 确认信任,或加 --trust-signer。`);
+        }
+
+        die(`提交 ${sha} 未签名且不在 ${paths.trustedKeysFile} 里。拒绝应用。`);
+    }
+
+    if (validSig) {
+        const hadKeys = trustedKeysPresent();
+
+        log.warn(hadKeys ? "这个提交由另一台机器的新密钥签名(尚未在本机 trusted-keys 中登记)" : "这台机器还没有信任过签名密钥");
+        log.info(`提交: ${sha}`);
+        log.info(`指纹: ${fp}`);
+
+        const choice = await choose("请选择处理方式 [t=信任并完整应用 / c=仅应用配置 / n=取消]", ["t", "c", "n"], "n");
+
+        if (choice === "t") {
+            rememberSigner(pub!);
+            log.ok(`已信任签名者 ${fp}`);
+
+            return "trusted";
+        }
+
+        if (choice === "c") {
+            log.warn(`强制应用 ${sha};跳过签名检查(插件与 hooks 关闭)`);
+
+            return "force";
+        }
+
+        die("已取消应用");
+    }
+
+    if (await confirm(`commit ${sha} 未签名。仍要仅应用配置吗?(插件与 hooks 保持关闭)`)) {
+        log.warn(`强制应用 ${sha};跳过了签名检查`);
+
+        return "force";
+    }
+
+    die(`提交 ${sha} 未签名。拒绝应用。`);
+}
+
 export async function trustSignerOfCommit(mirror: string, sha: string, allowPrompt: boolean): Promise<void> {
     const pub = signaturePubkeyLine(mirror, sha);
     const fp = pub ? fingerprintOfPubkeyLine(pub) : undefined;
@@ -346,7 +403,6 @@ export function requireTrustedCommit(mirror: string, sha: string): void {
 
 export type SignatureState = "trusted" | "untrusted" | "none";
 
-/** 返回签名状态与指纹(指纹可能为空串) */
 export function commitSignatureState(mirror: string, sha: string): { state: SignatureState; fingerprint: string } {
     let state: SignatureState = "none";
 
@@ -419,7 +475,6 @@ export function recordTrustedSigner(keyType: string, keyData: string, priv?: str
     log.info(`已为 ${email} 信任 ${keyType} 密钥`);
 }
 
-/** 私钥可以无密码签名时,输出其公钥行;否则返回 undefined */
 export function privateKeyPub(priv: string | undefined): string | undefined {
     if (!priv || !isFile(priv)) {
         return undefined;
@@ -434,7 +489,6 @@ export function privateKeyPub(priv: string | undefined): string | undefined {
         }
     }
 
-    // 组/其他人可写则拒绝
     if ((statSync(priv).mode & 0o022) !== 0) {
         return undefined;
     }
@@ -481,7 +535,6 @@ export function createDedicatedSigningKey(priv: string): void {
     chmodSync(priv, 0o600);
 }
 
-/** push 依次尝试:配置的密钥 → 无密码的 ~/.ssh/id_ed25519 → 专用密钥 */
 export function ensurePushSigner(): void {
     const home = dirname(dirname(paths.trustedKeysFile));
     let priv: string;
@@ -527,14 +580,12 @@ export function ensurePushSigner(): void {
     recordTrustedSigner(keyType!, keyData!, priv);
 }
 
-/** 远程尖端必须已由可信密钥签名。没有这道检查就不能变基,也不能补签名。 */
 export function requireTrustedRemoteTip(mirror: string, sha: string): void {
     if (!commitIsTrusted(mirror, sha)) {
         die(`远程提交 ${sha} 不是可信签名。拒绝合并,也不会为它签名。`);
     }
 }
 
-/** 只为调用方已经审阅过的那棵树补签名。树不一致就拒绝,空提交也不会改树。 */
 export function signReviewedTip(mirror: string, reviewedTree: string): void {
     if (!isFullSha(reviewedTree)) {
         die("拒绝为未经审阅的树签名");
@@ -566,7 +617,6 @@ export function signReviewedTip(mirror: string, reviewedTree: string): void {
     }
 }
 
-/** trust-key 子命令 */
 export function cmdTrustKey(pubFile: string | undefined, priv?: string): void {
     if (!pubFile || !isFile(pubFile)) {
         die("用法: omarsync trust-key --pubkey <ssh公钥> [--privkey 私钥]");

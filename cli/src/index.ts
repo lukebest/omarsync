@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { createCerebro } from "@visulima/cerebro";
-
+import { createCli } from "./core/cli";
+import { die } from "./core/log";
 import { executeApply } from "./commands/apply";
 import { executeConflicts } from "./commands/conflicts";
 import { executeDoctor } from "./commands/doctor";
@@ -11,38 +11,50 @@ import { executePull } from "./commands/pull";
 import { executePush } from "./commands/push";
 import { executeSetup } from "./commands/setup";
 import { executeStatus } from "./commands/status";
-import { die } from "./lib/log";
+import { executeSync } from "./commands/sync";
+import { paths } from "./lib/paths";
 import { ensureLocalScope } from "./lib/scope";
 import { cmdTrustKey } from "./lib/trust";
-import { paths } from "./lib/paths";
 
-// omarsync CLI(visulima 重构版)
-// 核心思想:track 模式点对点配置同步;推之前手动存;拉之后先审阅再应用;本机保留决定权。
-// 命令描述与注释一律使用中文。
+// omarsync CLI v2.1.0 (全 ESM + Visulima 轻量组件 + 并发异步引擎)
+// 核心思想:track 模式点对点配置同步;推之前先审阅确认;拉之后先审阅再应用;本机保留决定权。
 
-const cli = createCerebro("omarsync", {
-    packageName: "omarsync",
-    packageVersion: "2.0.1",
-});
+const cli = createCli("omarsync", "2.1.0", "Omarchy 多机配置点对点同步工具(推前存检查点,拉后先审阅再应用)");
 
 cli.addCommand({
     name: "status",
-    description: "显示同步状态(仓库、镜像、本机策略)",
+    description: "显示同步状态(支持 --json 与 --local 秒级本地扫描)",
     options: [
         {
             name: "json",
             type: Boolean,
             description: "以 JSON 输出(供状态栏面板读取)",
         },
+        {
+            name: "local",
+            type: Boolean,
+            description: "仅检测本机状态(不联网拉取远端,毫秒级返回)",
+        },
     ],
-    execute: ({ options }) => {
-        executeStatus(options["json"] === true);
+    execute: async ({ options }) => {
+        await executeStatus({
+            json: options["json"] === true,
+            localOnly: options["local"] === true,
+        });
+    },
+});
+
+cli.addCommand({
+    name: "sync",
+    description: "智能同步向导(自动识别 setup / 冲突 / apply / push 并保留审阅确认)",
+    execute: async () => {
+        await executeSync();
     },
 });
 
 cli.addCommand({
     name: "doctor",
-    description: "依赖体检(git/rsync/node/mise/gh、镜像与 dotfiles 仓库)",
+    description: "环境体检(依赖、签名密钥、trusted-keys、dotfiles 分支与冲突)",
     execute: () => {
         process.exitCode = executeDoctor();
     },
@@ -58,12 +70,12 @@ cli.addCommand({
 
 cli.addCommand({
     name: "push",
-    description: "手动存检查点,展示元数据与文件 diff,确认后签名并发布",
+    description: "先展示元数据与文件 diff,确认后先发布 dotfiles 再签名推送 main",
     options: [
         {
             name: "yes",
             type: Boolean,
-            description: "跳过发布确认(供面板自动推送使用)",
+            description: "跳过发布确认(供面板自动推送使用,不弹编辑器)",
         },
         {
             name: "notify",
@@ -72,7 +84,6 @@ cli.addCommand({
         },
     ],
     execute: async ({ options }) => {
-        // 旧面板把通知做成命令行参数。新面板改走 OMARSYNC_NOTIFY,两种都认。
         if (options["notify"] === true) {
             process.env["OMARSYNC_NOTIFY"] = "1";
         }
@@ -99,16 +110,16 @@ cli.addCommand({
             description: "仓库名,形如 owner/name(默认 <你>/omarchy-config)",
         },
     ],
-    execute: ({ options }) => {
-        executeInit(typeof options["repo"] === "string" ? options["repo"] : undefined);
+    execute: async ({ options }) => {
+        await executeInit(typeof options["repo"] === "string" ? options["repo"] : undefined);
     },
 });
 
 cli.addCommand({
     name: "setup",
     description: "一键装机引导:装依赖、登录 GitHub、初始化仓库",
-    execute: () => {
-        executeSetup();
+    execute: async () => {
+        await executeSetup();
     },
 });
 
@@ -122,12 +133,12 @@ cli.addCommand({
 
 cli.addCommand({
     name: "apply",
-    description: "审阅自上次应用以来的全部更改,确认后才写入(需要 --commit)。不可信时跳过插件、钩子、主题和用户服务",
+    description: "审阅自上次应用以来的全部更改,确认后才写入(终端可省略 --commit 自动选最新)。不可信时跳过插件、钩子、主题和用户服务",
     options: [
         {
             name: "commit",
             type: String,
-            description: "你审阅过的 40 位 commit sha(必填)",
+            description: "你审阅过的 40 位 commit sha(非交互必填)",
         },
         {
             name: "no-packages",
@@ -163,9 +174,9 @@ cli.addCommand({
 
 cli.addCommand({
     name: "conflicts",
-    description: "列出 mise dot 同步冲突,用本机编辑器打开审阅",
-    execute: () => {
-        executeConflicts();
+    description: "列出 mise dot 同步冲突并提供交互解决(编辑器打开/采用远程/保留本机)",
+    execute: async () => {
+        await executeConflicts();
     },
 });
 
@@ -196,7 +207,6 @@ cli.addCommand({
     name: "scope-path",
     description: "打印本机 scope 文件路径(不存在则从示例复制一份)",
     execute: () => {
-        // scope 示例文件在仓库根目录(dist/index.js 的上两级)
         const root = new URL("../..", import.meta.url).pathname;
 
         try {

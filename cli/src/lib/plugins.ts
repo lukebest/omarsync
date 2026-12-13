@@ -1,17 +1,19 @@
-import { mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { homedir } from "node:os";
 
-import { capture, isDir, isFile, mktempDir, resolveTool, rmrf } from "./exec";
-import { git, gitOut } from "./git";
+import { capture, captureAsync, isDir, isFile, mktempDir, resolveTool, rmrf } from "./exec";
+import { git, gitOut, gitOutAsync } from "./git";
 import { die, log, readTextFile } from "./log";
 import { MAX_FILE_SIZE, omarchy, omarchyShell, PLUGIN_ID, rsync } from "./omarchy";
 import { paths } from "./paths";
 import { isFullSha } from "./trust";
 
-// 第三方 Omarchy shell 插件的导出与安装。1:1 移植自 src/plugins.lua。
-// https 插件按 commit 钉住;无远程的插件整体复制进快照(符号链接被剥掉)。
+// 第三方 Omarchy shell 插件的导出与安装(支持异步内存哈希比对,消除 status 阶段 rsync 拷贝)。
 
 const HOME = homedir();
+const MAX_LOCAL_PLUGIN_BYTES = 50 * 1024 * 1024;
 
 function pluginDir(id: string): string {
     return `${HOME}/.config/omarchy/plugins/${id}`;
@@ -29,7 +31,6 @@ function localPluginUrl(url: string): boolean {
     return url.startsWith("file:///") && !url.includes("..") && !url.includes("\n");
 }
 
-/** 本机排除名单:一行一个插件 id(# 为注释)。名单里的插件不导出也不安装 */
 export function skipSet(): Set<string> {
     const set = new Set<string>();
 
@@ -50,7 +51,28 @@ interface PluginRow {
     firstParty?: unknown;
 }
 
-/** 读取 omarchy plugin list --json;失败返回 undefined */
+async function listPluginsAsync(): Promise<PluginRow[] | undefined> {
+    const bin = resolveTool("omarchy");
+
+    if (!bin) {
+        return undefined;
+    }
+
+    const result = await captureAsync(bin, ["plugin", "list", "--json"], [], 15_000);
+
+    if (result.code !== 0) {
+        return undefined;
+    }
+
+    try {
+        const data = JSON.parse(result.stdout) as unknown;
+
+        return Array.isArray(data) ? (data as PluginRow[]) : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
 function listPlugins(): PluginRow[] | undefined {
     const bin = resolveTool("omarchy");
 
@@ -73,7 +95,7 @@ function listPlugins(): PluginRow[] | undefined {
     }
 }
 
-interface PluginRecord {
+export interface PluginRecord {
     id: string;
     url: string;
     commit: string;
@@ -81,7 +103,118 @@ interface PluginRecord {
     local: boolean;
 }
 
-/** mode "apply" 写快照;"check" 只探测(清单不可用时返回 false,不动现有快照) */
+/** 计算目录的确定性内容指纹(排除 .git / node_modules / __pycache__ / *.pyc / symlink / 超大文件) */
+export function directoryContentHash(rootDir: string): string {
+    const hash = createHash("sha256");
+
+    if (!isDir(rootDir)) {
+        return "";
+    }
+
+    function walk(current: string, relPrefix: string): void {
+        const entries = readdirSync(current, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+
+        for (const entry of entries) {
+            if (entry.name === ".git" || entry.name === "node_modules" || entry.name === "__pycache__" || entry.name.endsWith(".pyc")) {
+                continue;
+            }
+
+            if (entry.isSymbolicLink()) {
+                continue;
+            }
+
+            const full = join(current, entry.name);
+            const rel = relPrefix === "" ? entry.name : `${relPrefix}/${entry.name}`;
+
+            if (entry.isDirectory()) {
+                hash.update(`D:${rel}\n`);
+                walk(full, rel);
+            } else if (entry.isFile()) {
+                const st = statSync(full);
+
+                if (st.size > MAX_LOCAL_PLUGIN_BYTES) {
+                    continue;
+                }
+
+                hash.update(`F:${rel}:${st.mode & 0o777}:`);
+                hash.update(readFileSync(full));
+                hash.update("\n");
+            }
+        }
+    }
+
+    walk(rootDir, "");
+
+    return hash.digest("hex");
+}
+
+export interface PluginsSnapshot {
+    readonly known: boolean;
+    readonly pluginsJson: string;
+    readonly localHashes: ReadonlyMap<string, string>;
+}
+
+/** 仅在内存采集 plugins.json 内容与本地插件目录哈希(零临时拷贝,供 status/dirty 判定用) */
+export async function collectPluginsSnapshotAsync(): Promise<PluginsSnapshot> {
+    const listing = await listPluginsAsync();
+
+    if (!listing) {
+        return { known: false, pluginsJson: "[]\n", localHashes: new Map() };
+    }
+
+    const skip = skipSet();
+    const candidates: { id: string; enabled: boolean; dir: string }[] = [];
+
+    for (const row of listing) {
+        if (row.firstParty === true || typeof row.id !== "string") {
+            continue;
+        }
+
+        const id = row.id;
+
+        if (skip.has(id) || !validPluginId(id) || id === PLUGIN_ID) {
+            continue;
+        }
+
+        candidates.push({ id, enabled: row.enabled === true, dir: pluginDir(id) });
+    }
+
+    const records: PluginRecord[] = [];
+    const localHashes = new Map<string, string>();
+
+    await Promise.all(
+        candidates.map(async ({ id, enabled, dir }) => {
+            let url: string | undefined;
+            let rev: string | undefined;
+
+            if (isDir(`${dir}/.git`)) {
+                const [u, r] = await Promise.all([
+                    gitOutAsync(["-C", dir, "remote", "get-url", "origin"]),
+                    gitOutAsync(["-C", dir, "rev-parse", "--verify", "HEAD"]),
+                ]);
+
+                url = u;
+                rev = isFullSha(r) ? r : undefined;
+            }
+
+            if (url && httpsPluginUrl(url) && rev) {
+                records.push({ id, url, commit: rev, enabled, local: false });
+            } else if (isDir(dir)) {
+                localHashes.set(id, directoryContentHash(dir));
+                records.push({ id, url: "", commit: "", enabled, local: true });
+            }
+        }),
+    );
+
+    records.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+
+    return {
+        known: true,
+        pluginsJson: `${JSON.stringify(records, undefined, 2)}\n`,
+        localHashes,
+    };
+}
+
 export function exportPlugins(dest: string, mode: "apply" | "check"): boolean {
     const listing = listPlugins();
 
@@ -142,15 +275,12 @@ export function exportPlugins(dest: string, mode: "apply" | "check"): boolean {
         if (url && httpsPluginUrl(url) && rev) {
             records.push({ id, url, commit: rev, enabled, local: false });
         } else if (isDir(dir)) {
-            // check 与 apply 都要记录本地插件。check 写到临时目录;
-            // 漏记的话,每次 status 都会把镜像看成脏的,状态栏一直提示 push。
             copyLocalPlugin(dir, `${dest}/plugins-local/${id}`);
             records.push({ id, url: "", commit: "", enabled, local: true });
         }
     }
 
-    // 按 id 排序,保证输出稳定
-    records.sort((a, b) => (a.id < b.id ? -1 : 1));
+    records.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     writeFileSync(`${dest}/plugins.json`, `${JSON.stringify(records, undefined, 2)}\n`);
 
     return true;
@@ -166,7 +296,6 @@ export function copyLocalPlugin(src: string, dest: string): void {
         ".git/",
         "--exclude",
         "node_modules/",
-        // 解释器缓存是机器生成的,每次跑都变,同步只会制造噪音
         "--exclude",
         "__pycache__/",
         "--exclude",
@@ -175,7 +304,6 @@ export function copyLocalPlugin(src: string, dest: string): void {
         `${dest}/`,
     ]);
 
-    // 剥掉快照里的所有符号链接(插件目录不允许符号链接)
     const find = resolveTool("find");
     const out = find ? capture(find, [dest, "-type", "l", "-print"]).stdout : "";
 

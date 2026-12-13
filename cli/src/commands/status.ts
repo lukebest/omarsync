@@ -1,23 +1,26 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { homedir } from "node:os";
+
+import { bold, cyan, dim, green, red, yellow } from "@visulima/colorize";
 
 import { isDir, resolveTool, run } from "../lib/exec";
-import { ghInstalled, ghLoggedIn, githubUser } from "../lib/gh";
-import { gitCapture, gitOut } from "../lib/git";
-import { log, readTextFile } from "../lib/log";
-import { mirrorDirty } from "../lib/meta";
+import { ghAuthInfoAsync } from "../lib/gh";
+import { gitCaptureAsync, gitOutAsync } from "../lib/git";
+import { readTextFile } from "../lib/log";
+import { mirrorDirtyDetailAsync } from "../lib/meta";
 import * as mise from "../lib/mise";
-import { configGet, paths } from "../lib/paths";
 import { dotBranch, dotRepoName } from "../lib/omarchy";
+import { configGet, paths } from "../lib/paths";
 import { commitSignatureState, firstApplyAvailable, isFullSha, trustedKeysPresent } from "../lib/trust";
 import { displayTime, displayToken } from "../lib/util";
 
-// status --json 聚合与 status.json 落盘。
-// JSON schema 与旧版完全一致(面板 Panel.qml/Model.js 依赖)。
-// dirty 判定:mise 有未保存的改动(元数据镜像 dirty 随 push/apply 阶段的 meta.ts 一起接)。
+// status --json 聚合与 status.json 原子落盘:
+//   - 4 路 Promise.all 并发采集(GitHub 认证 | mise 只读状态 | 远端单次 fetch+计数 | 内存脏检测)
+//   - 彻底只读(不调用 mise.save 污染历史)
+//   - 支持 --local 零网络极速刷新与 assumeLockHeld 修复锁自检死锁
 
-interface Status {
+export interface Status {
+    schemaVersion: number;
     ghInstalled: boolean;
     loggedIn: boolean;
     user: string;
@@ -41,46 +44,79 @@ interface Status {
     error: string;
     miseConnected: boolean;
     changedFiles: string[];
+    conflicts: string[];
+    unpublishedDotfiles: number;
+    incomingDotfiles: number;
+    dirtyReasons: string[];
 }
 
-/** 与旧版 read_counts 等价:返回 [behind, ahead, remoteSha];无法联系远程返回 undefined */
-function readCounts(mirror: string, branch: string): [number, number, string] | undefined {
-    const ls = gitCapture(["-C", mirror, "ls-remote", "--exit-code", "--heads", "origin", branch]);
+export interface StatusOptions {
+    readonly json?: boolean;
+    readonly localOnly?: boolean;
+    readonly assumeLockHeld?: boolean;
+}
 
-    if (ls.code === 2) {
-        return [0, 0, ""];
+/** 单次 fetch + rev-list --left-right --count(localOnly 时零网络读取本地已有远程引用) */
+async function readCountsAsync(
+    mirror: string,
+    branch: string,
+    localOnly: boolean,
+): Promise<{ behind: number; ahead: number; remoteSha: string } | undefined> {
+    if (!localOnly) {
+        const fetched = await gitCaptureAsync(
+            ["-C", mirror, "fetch", "--no-tags", "--quiet", "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`],
+            30_000,
+        );
+
+        if (!fetched.ok) {
+            const ls = await gitCaptureAsync(["-C", mirror, "ls-remote", "--exit-code", "--heads", "origin", branch], 15_000);
+
+            if (ls.code === 2) {
+                return { behind: 0, ahead: 0, remoteSha: "" };
+            }
+
+            return undefined;
+        }
     }
 
-    if (!ls.ok || !gitCapture(["-C", mirror, "fetch", "--quiet", "origin", branch]).ok) {
-        return undefined;
-    }
-
-    let sha = gitOut(["-C", mirror, "rev-parse", "--verify", `refs/remotes/origin/${branch}^{commit}`]);
+    let sha = await gitOutAsync(["-C", mirror, "rev-parse", "--verify", "--quiet", `refs/remotes/origin/${branch}^{commit}`]);
 
     if (!isFullSha(sha)) {
         sha = undefined;
     }
 
-    const head = gitOut(["-C", mirror, "rev-parse", "--verify", "--quiet", "HEAD"]);
+    const head = await gitOutAsync(["-C", mirror, "rev-parse", "--verify", "--quiet", "HEAD"]);
 
     if (!head) {
-        const remoteCount = sha ? Number(gitOut(["-C", mirror, "rev-list", "--count", sha]) ?? 0) : 0;
+        const remoteCount = sha ? Number((await gitOutAsync(["-C", mirror, "rev-list", "--count", sha])) ?? 0) : 0;
 
-        return [remoteCount, 0, sha ?? ""];
+        return { behind: remoteCount, ahead: 0, remoteSha: sha ?? "" };
     }
 
     if (!sha) {
-        return [0, 0, ""];
+        return { behind: 0, ahead: 0, remoteSha: "" };
     }
 
-    const behind = Number(gitOut(["-C", mirror, "rev-list", "--count", `HEAD..${sha}`]) ?? 0);
-    const ahead = Number(gitOut(["-C", mirror, "rev-list", "--count", `${sha}..HEAD`]) ?? 0);
+    const lr = await gitOutAsync(["-C", mirror, "rev-list", "--left-right", "--count", `${head}...${sha}`]);
 
-    return [behind, ahead, sha];
+    if (!lr) {
+        return { behind: 0, ahead: 0, remoteSha: sha };
+    }
+
+    const [aheadRaw, behindRaw] = lr.trim().split(/\s+/);
+
+    return {
+        ahead: Number(aheadRaw ?? 0) || 0,
+        behind: Number(behindRaw ?? 0) || 0,
+        remoteSha: sha,
+    };
 }
 
-/** 是否有其他 omarsync 进程在跑(flock 探测) */
-function isRunning(): boolean {
+function isRunning(assumeLockHeld: boolean): boolean {
+    if (assumeLockHeld) {
+        return false;
+    }
+
     const flock = resolveTool("flock");
 
     if (!flock) {
@@ -92,53 +128,24 @@ function isRunning(): boolean {
     return !run(flock, ["-n", paths.lockFile, "-c", "true"]);
 }
 
-/** mise 侧是否有改动:跑一次 save(无变化是幂等 no-op),看是否产生新检查点 */
-function miseDirty(): boolean {
-    if (!mise.available() || !mise.featureOk()) {
-        return false;
-    }
+export async function collectStatusAsync(options: StatusOptions = {}): Promise<Status> {
+    const localOnly = options.localOnly === true;
+    const assumeLockHeld = options.assumeLockHeld === true;
+    const mirror = paths.mirrorDir;
+    const mirrorReady = isDir(`${mirror}/.git`);
+    const branch = configGet("BRANCH", readTextFile) ?? "main";
+    const miseAvail = mise.available();
 
-    return mise.save() === true;
-}
-
-/** 最近一次 mise 检查点改动的文件(历史仓库里路径带 home/ 前缀,剥掉) */
-function changedFiles(): string[] {
-    const repo = join(homedir(), ".local", "state", "mise", "history", "repo.git");
-
-    if (!isDir(repo)) {
-        return [];
-    }
-
-    const out = gitOut([`--git-dir=${repo}`, "show", "--name-only", "--format=", "HEAD"]) ?? "";
-    const files: string[] = [];
-    const seen = new Set<string>();
-
-    for (const line of out.split("\n")) {
-        const rel = line.replace(/^home\//, "");
-
-        if (rel !== "" && !seen.has(rel)) {
-            seen.add(rel);
-            files.push(rel);
-
-            if (files.length >= 30) {
-                break;
-            }
-        }
-    }
-
-    return files;
-}
-
-function collect(): Status {
     const st: Status = {
+        schemaVersion: 2,
         ghInstalled: false,
         loggedIn: false,
         user: "",
         repo: configGet("REPO", readTextFile) ?? "",
         dotRepo: dotRepoName(),
         dotBranch: dotBranch(),
-        branch: configGet("BRANCH", readTextFile) ?? "main",
-        initialized: false,
+        branch,
+        initialized: mirrorReady,
         dirty: false,
         behind: null,
         ahead: null,
@@ -150,134 +157,174 @@ function collect(): Status {
         hasTrustedKeys: false,
         firstApply: false,
         lastPush: { host: "", time: "", omarchyVersion: "" },
-        running: false,
+        running: isRunning(assumeLockHeld),
         error: "",
         miseConnected: false,
         changedFiles: [],
+        conflicts: [],
+        unpublishedDotfiles: 0,
+        incomingDotfiles: 0,
+        dirtyReasons: [],
     };
 
-    if (ghInstalled()) {
-        st.ghInstalled = true;
+    const [authInfo, miseSt] = await Promise.all([
+        ghAuthInfoAsync(),
+        miseAvail ? mise.statusAsync() : Promise.resolve(undefined),
+    ]);
 
-        if (ghLoggedIn()) {
-            st.loggedIn = true;
-            st.user = githubUser() ?? "";
+    st.ghInstalled = authInfo.installed;
+    st.loggedIn = authInfo.loggedIn;
+    st.user = authInfo.user;
+
+    if (miseAvail) {
+        st.miseConnected = mise.originConnected(miseSt);
+        st.conflicts = mise.conflictPaths(miseSt);
+        st.incomingDotfiles = mise.pendingIncomingPaths(miseSt).length;
+    }
+
+    if (!mirrorReady) {
+        return st;
+    }
+
+    const metaRaw = readTextFile(join(mirror, "omarsync.json"));
+
+    if (metaRaw) {
+        try {
+            const data = JSON.parse(metaRaw) as Record<string, unknown>;
+
+            st.lastPush.host = displayToken(data.host);
+            st.lastPush.time = displayTime(data.pushedAt);
+            st.lastPush.omarchyVersion = displayToken(data.omarchyVersion);
+        } catch {
+            // 元数据损坏不算致命
         }
     }
 
-    if (isRunning()) {
-        st.running = true;
+    if (st.running) {
+        return st;
     }
 
-    if (mise.available()) {
-        st.miseConnected = mise.originConnected();
+    // 并发跑:镜像脏检测 | 远端提交计数 | 镜像是否 detached HEAD
+    const [metaDirtyRes, counts, symRef] = await Promise.all([
+        mirrorDirtyDetailAsync(mirror),
+        readCountsAsync(mirror, st.branch, localOnly),
+        gitCaptureAsync(["-C", mirror, "symbolic-ref", "-q", "HEAD"]),
+    ]);
+
+    const unsaved = miseAvail ? mise.unsavedFiles(miseSt) : [];
+    const unpublished = miseAvail ? mise.unpublishedLocalState() : { count: 0, files: [] };
+
+    st.unpublishedDotfiles = unpublished.count;
+
+    const reasons = [...metaDirtyRes.reasons];
+    const changedSet = new Set<string>([...unsaved, ...unpublished.files]);
+
+    if (changedSet.size > 0 || unpublished.count > 0) {
+        if (!reasons.includes("files")) {
+            reasons.unshift("files");
+        }
     }
 
-    if (isDir(`${paths.mirrorDir}/.git`)) {
-        st.initialized = true;
-        const mirror = paths.mirrorDir;
+    st.changedFiles = [...changedSet].slice(0, 30);
+    st.dirtyReasons = reasons;
+    st.dirty = metaDirtyRes.dirty || st.changedFiles.length > 0 || unpublished.count > 0;
 
-        if (!st.running) {
-            let dirty = mirrorDirty(mirror);
+    if (counts) {
+        st.behind = counts.behind;
+        st.ahead = counts.ahead;
 
-            if (!dirty) {
-                dirty = miseDirty();
+        if (isFullSha(counts.remoteSha)) {
+            st.remoteCommit = counts.remoteSha;
+            st.hasTrustedKeys = trustedKeysPresent();
 
-                if (dirty) {
-                    st.changedFiles = changedFiles();
-                }
-            }
+            const { state, fingerprint } = commitSignatureState(mirror, counts.remoteSha);
 
-            st.dirty = dirty;
-
-            const counts = readCounts(mirror, st.branch);
-
-            if (counts) {
-                const [behind, ahead, tip] = counts;
-
-                st.behind = behind;
-                st.ahead = ahead;
-
-                if (isFullSha(tip)) {
-                    st.remoteCommit = tip;
-                    st.hasTrustedKeys = trustedKeysPresent();
-
-                    const { state, fingerprint } = commitSignatureState(mirror, tip);
-
-                    st.remoteSignature = state;
-                    st.signerFingerprint = fingerprint;
-                    st.remoteSigned = state === "trusted";
-                    st.firstApply = firstApplyAvailable();
-                }
-            } else {
-                st.error = "could not fetch origin";
-            }
-
-            if (!gitCapture(["-C", mirror, "symbolic-ref", "-q", "HEAD"]).ok) {
-                const head = gitOut(["-C", mirror, "rev-parse", "--verify", "HEAD"]);
-
-                if (isFullSha(head)) {
-                    st.pinnedCommit = head;
-                }
-            }
+            st.remoteSignature = state;
+            st.signerFingerprint = fingerprint;
+            st.remoteSigned = state === "trusted";
+            st.firstApply = firstApplyAvailable();
         }
+    } else if (!localOnly) {
+        st.error = "could not fetch origin";
+    }
 
-        const metaRaw = readTextFile(join(mirror, "omarsync.json"));
+    if (!symRef.ok) {
+        const head = await gitOutAsync(["-C", mirror, "rev-parse", "--verify", "--quiet", "HEAD"]);
 
-        if (metaRaw) {
-            try {
-                const data = JSON.parse(metaRaw) as Record<string, unknown>;
-
-                st.lastPush.host = displayToken(data.host);
-                st.lastPush.time = displayTime(data.pushedAt);
-                st.lastPush.omarchyVersion = displayToken(data.omarchyVersion);
-            } catch {
-                // 元数据损坏不算致命
-            }
+        if (isFullSha(head)) {
+            st.pinnedCommit = head;
         }
+    }
+
+    if (st.conflicts.length > 0 && st.error === "") {
+        st.error = `${st.conflicts.length} dotfile conflict(s)`;
     }
 
     return st;
 }
 
-/** 落盘 status.json 并返回文本(两种模式都落盘,避免二次采集时 save 已消费改动) */
+/** 原子落盘 status.json(写临时文件后 rename,避免面板 FileView 读到半截 JSON) */
 function writeJson(st: Status): string {
     const text = JSON.stringify(st);
 
     mkdirSync(paths.stateDir, { recursive: true });
-    writeFileSync(paths.statusJson, `${text}\n`);
+
+    const tmp = `${paths.statusJson}.tmp.${process.pid}`;
+
+    writeFileSync(tmp, `${text}\n`);
+    renameSync(tmp, paths.statusJson);
 
     return text;
 }
 
-export function executeStatus(json: boolean): void {
-    const st = collect();
+export async function executeStatus(options: StatusOptions = {}): Promise<Status> {
+    const st = await collectStatusAsync(options);
     const text = writeJson(st);
 
-    if (json) {
+    if (options.json) {
         process.stdout.write(`${text}\n`);
 
-        return;
+        return st;
     }
 
-    const githubState = st.loggedIn ? st.user : st.ghInstalled ? "signed out" : "cli missing";
+    const githubState = st.loggedIn ? green(st.user || "signed in") : st.ghInstalled ? yellow("未登录") : red("未安装 gh");
+    const syncText =
+        st.conflicts.length > 0
+            ? red(`${st.conflicts.length} 个冲突待解决`)
+            : st.dirty && (st.behind ?? 0) > 0
+              ? yellow("本地有改动且远程有新提交")
+              : st.dirty
+                ? yellow(`有本地改动 (${st.dirtyReasons.join(", ") || "files"})`)
+                : (st.behind ?? 0) > 0
+                  ? cyan(`落后远程 ${st.behind} 个提交`)
+                  : (st.ahead ?? 0) > 0
+                    ? yellow(`领先远程 ${st.ahead} 个提交`)
+                    : green("已同步");
 
-    log.info(`github: ${githubState}`);
-    log.info(`repo: ${st.repo === "" ? "<unset>" : st.repo} (${st.branch})`);
-    log.info(`mirror: ${st.initialized ? "ready" : "not initialized"}`);
-    log.info(`mise dot: ${st.miseConnected ? "connected" : "not connected"}`);
-    log.info(`local changes: ${st.dirty ? "yes" : "no"}`);
-    log.info(`behind: ${String(st.behind)}  ahead: ${String(st.ahead)}`);
+    process.stdout.write(`${bold("Omarsync 状态")}\n`);
+    process.stdout.write(`  GitHub    : ${githubState}\n`);
+    process.stdout.write(`  仓库      : ${st.repo === "" ? dim("<未设置>") : st.repo} (${st.branch} / ${st.dotBranch})\n`);
+    process.stdout.write(`  镜像      : ${st.initialized ? green("就绪") : yellow("未初始化")}\n`);
+    process.stdout.write(`  mise dot  : ${st.miseConnected ? green("已连接") : yellow("未连接")}\n`);
+    process.stdout.write(`  同步状态  : ${syncText}\n`);
+
+    if (st.changedFiles.length > 0) {
+        process.stdout.write(`  改动文件  : ${st.changedFiles.slice(0, 8).join(", ")}${st.changedFiles.length > 8 ? ` (+${st.changedFiles.length - 8})` : ""}\n`);
+    }
 
     if (st.remoteCommit !== "") {
-        log.info(`signature: ${st.remoteSignature}${st.signerFingerprint === "" ? "" : ` ${st.signerFingerprint}`}`);
+        const sigColor = st.remoteSigned ? green(st.remoteSignature) : st.remoteSignature === "untrusted" ? yellow("untrusted") : red("none");
+
+        process.stdout.write(`  远程提交  : ${st.remoteCommit.slice(0, 12)} (${sigColor}${st.signerFingerprint ? ` ${st.signerFingerprint}` : ""})\n`);
     }
 
     if (st.lastPush.time !== "") {
-        log.info(`last push: ${st.lastPush.time} from ${st.lastPush.host}`);
+        process.stdout.write(`  上次推送  : ${st.lastPush.time} (${st.lastPush.host})\n`);
     }
 
     if (st.error !== "") {
-        log.warn(st.error);
+        process.stdout.write(`  ${red("错误")}      : ${st.error}\n`);
     }
+
+    return st;
 }

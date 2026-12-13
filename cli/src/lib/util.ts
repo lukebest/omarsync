@@ -3,9 +3,8 @@ import * as readline from "node:readline";
 
 import { paths } from "./paths";
 
-// 小工具:主机名、时间戳、tty 确认、配置写入。
+// 小工具:主机名、时间戳、tty 确认/多选、配置写入。
 
-/** 面板会画出这些字段。只留普通记号,丢掉远程元数据里的标记。 */
 export function displayToken(value: unknown): string {
     if (typeof value !== "string") {
         return "";
@@ -16,7 +15,6 @@ export function displayToken(value: unknown): string {
     return cleaned.length > 64 ? cleaned.slice(0, 64) : cleaned;
 }
 
-/** 只接受常见 ISO-8601 时间,避免把远程字符串直接画进面板。 */
 export function displayTime(value: unknown): string {
     if (typeof value !== "string") {
         return "";
@@ -25,7 +23,6 @@ export function displayTime(value: unknown): string {
     return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?$/.test(value) ? value : "";
 }
 
-/** 主机名(只留安全字符) */
 export function hostnameSafe(): string {
     let name = "";
 
@@ -40,7 +37,6 @@ export function hostnameSafe(): string {
     return name === "" ? "unknown" : name;
 }
 
-/** 本地时区的 ISO8601(等价 date -Iseconds) */
 export function iso8601(): string {
     const date = new Date();
     const offset = -date.getTimezoneOffset();
@@ -52,12 +48,10 @@ export function iso8601(): string {
     return `${local}${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`;
 }
 
-/** 标准输入输出都是终端(交互提示用) */
 export function stdinIsTty(): boolean {
     return process.stdin.isTTY === true && process.stdout.isTTY === true;
 }
 
-/** y/N 确认;非终端一律返回 false(合并确认必须真人输入) */
 export async function confirm(prompt: string): Promise<boolean> {
     if (!stdinIsTty()) {
         return false;
@@ -73,7 +67,29 @@ export async function confirm(prompt: string): Promise<boolean> {
     });
 }
 
-/** 写配置项(KEY=VALUE,替换同名行,与旧版一致) */
+/** 交互式单字母多选;非终端直接返回 fallback */
+export async function choose<T extends string>(prompt: string, options: readonly T[], fallback: T): Promise<T> {
+    if (!stdinIsTty()) {
+        return fallback;
+    }
+
+    const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
+    const allowed = new Set<string>(options.map((o) => o.toLowerCase()));
+
+    return new Promise((resolve) => {
+        rl.question(`${prompt}: `, (answer) => {
+            rl.close();
+            const normalized = answer.trim().toLowerCase();
+
+            if (allowed.has(normalized)) {
+                resolve(normalized as T);
+            } else {
+                resolve(fallback);
+            }
+        });
+    });
+}
+
 export function configSet(key: string, value: string): void {
     let lines: string[] = [];
 

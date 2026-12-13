@@ -8,11 +8,11 @@ import { paths } from "../lib/paths";
 import { stdinIsTty } from "../lib/util";
 import { ensureDotfilesRepo, executeInit } from "./init";
 import { executeLogin } from "./login";
+import { executeStatus } from "./status";
 
 // setup:一键装机引导——装依赖、登录 GitHub、初始化,最后提示 push 还是 apply。
-// 对应旧版 cmd_setup。
 
-export function executeSetup(): void {
+export async function executeSetup(): Promise<void> {
     if (!stdinIsTty()) {
         die("setup 需要终端。运行: omarsync setup");
     }
@@ -38,19 +38,19 @@ export function executeSetup(): void {
     }
 
     if (!isDir(`${paths.mirrorDir}/.git`)) {
-        executeInit(undefined);
+        await executeInit(undefined);
     } else {
         ensureDotfilesRepo();
+        await executeStatus({ json: false, localOnly: true });
     }
 
-    // 空仓库 rev-parse 会失败,这里只探测不致命
     const sha = gitOut(["-C", paths.mirrorDir, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main^{commit}"]);
 
     if (sha) {
-        log.info(`仓库已有 commit ${sha}`);
-        log.info("打开面板选择 apply(先审阅再应用)");
+        log.ok(`仓库已有 commit ${sha}`);
+        log.info("下一步: 运行 omarsync apply 或在面板点 apply(先审阅再应用)");
     } else {
-        log.info("仓库是空的");
-        log.info("打开面板选择 push");
+        log.ok("仓库已就绪(空仓库)");
+        log.info("下一步: 运行 omarsync push 或在面板点 push 上传本机配置");
     }
 }

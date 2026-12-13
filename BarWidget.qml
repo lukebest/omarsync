@@ -12,17 +12,17 @@ BarWidget {
   readonly property string cliPath: Model.pathFromUrl(Qt.resolvedUrl("bin/omarsync"))
   readonly property string manifestPath: Model.pathFromUrl(Qt.resolvedUrl("manifest.json"))
   property string version: ""
-  // bin/omarsync 是可执行 wrapper(自带 shebang 和环境清洗),直接执行即可
-  readonly property string trustedShell: ""
   readonly property int outputLimit: 65536
-  readonly property int statusDeadlineMs: 120000
+  readonly property int statusDeadlineMs: 90000
+  readonly property int localStatusDeadlineMs: 15000
   readonly property int pushDeadlineMs: 300000
+
   property var status: ({})
   property bool statusReady: false
   property bool statusAborted: false
   property string statusError: ""
   property int rememberedAutoMin: 30
-  readonly property bool busy: statusProcess.running || pushProcess.running || status.running === true
+  readonly property bool busy: statusProcess.running || localStatusProcess.running || pushProcess.running || status.running === true
 
   function trustedEnvironment() {
     var env = {
@@ -31,15 +31,15 @@ BarWidget {
       "LANG": "C.UTF-8",
       "LC_ALL": "C.UTF-8",
       "OMARCHY_PATH": "/usr/share/omarchy",
-      "OMARSYNC_NOTIFY": root.settingBool("notify", true) ? "1" : "0"
+      "OMARSYNC_NOTIFY": root.settingBool("notify", true) ? "1" : "0",
+      "OMARSYNC_FAST_SHIM": "1"
     }
     var names = [
       "http_proxy", "https_proxy", "all_proxy", "no_proxy",
       "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"
     ]
-    var i, value
-    for (i = 0; i < names.length; i++) {
-      value = Quickshell.env(names[i]) || ""
+    for (var i = 0; i < names.length; i++) {
+      var value = Quickshell.env(names[i]) || ""
       if (value !== "")
         env[names[i]] = value
     }
@@ -59,12 +59,8 @@ BarWidget {
   }
 
   function trustedCommand(args) {
-    var command = []
-    if (root.trustedShell !== "")
-      command.push(root.trustedShell)
-    command.push(root.cliPath)
-    var index
-    for (index = 0; index < args.length; index++)
+    var command = [root.cliPath]
+    for (var index = 0; index < args.length; index++)
       command.push(String(args[index]))
     return command
   }
@@ -72,7 +68,7 @@ BarWidget {
   function expireProcess(proc, message) {
     if (!proc.running)
       return
-    if (proc === statusProcess)
+    if (proc === statusProcess || proc === localStatusProcess)
       root.statusAborted = true
     root.statusError = message
     proc.signal(15)
@@ -81,6 +77,7 @@ BarWidget {
         proc.signal(9)
     })
   }
+
   readonly property bool dirty: status.dirty === true
   readonly property var icon: Model.iconState(root.status, root.statusError)
 
@@ -92,8 +89,10 @@ BarWidget {
     : false
 
   function open() {
-    if (panelLoader.item)
+    if (panelLoader.item) {
       panelLoader.item.open()
+      root.refreshLocalStatus()
+    }
   }
 
   function close() {
@@ -102,8 +101,12 @@ BarWidget {
   }
 
   function toggle() {
-    if (panelLoader.item)
+    if (panelLoader.item) {
+      var opening = panelLoader.item.opened !== true
       panelLoader.item.toggle()
+      if (opening)
+        root.refreshLocalStatus()
+    }
   }
 
   function closeForPopoutSwitch() {
@@ -140,13 +143,11 @@ BarWidget {
 
   function persistSettings(values) {
     var entry = { id: root.moduleName }
-    var existing
-    for (existing in root.settings) {
+    for (var existing in root.settings) {
       if (existing !== "id")
         entry[existing] = root.settings[existing]
     }
-    var key
-    for (key in values)
+    for (var key in values)
       entry[key] = values[key]
     root.settings = entry
     if (panelLoader.item && "settings" in panelLoader.item)
@@ -170,6 +171,21 @@ BarWidget {
     root.statusError = parsed.error || ""
   }
 
+  /** 秒级本地扫描(零网络,打开面板时自动刷新改动文件) */
+  function refreshLocalStatus() {
+    if (statusProcess.running || localStatusProcess.running || root.cliPath === "")
+      return
+    var home = Quickshell.env("HOME") || ""
+    if (home === "")
+      return
+    root.statusAborted = false
+    root.armProcess(localStatusProcess)
+    localStatusProcess.command = root.trustedCommand(["status", "--local", "--json"])
+    localStatusDeadline.restart()
+    localStatusProcess.running = true
+  }
+
+  /** 完整扫描(含远端 GitHub fetch 与签名检查) */
   function refreshStatus() {
     if (statusProcess.running || root.cliPath === "")
       return
@@ -183,14 +199,12 @@ BarWidget {
     statusProcess.running = true
   }
 
-  // 手动 push:必须亲眼看到 diff 再确认,所以一律弹浮动终端
   function pushNow() {
     if (root.cliPath === "")
       return
     root.runInTerminal(root.quotedCli() + " push")
   }
 
-  // 自动 push(设置里开启):非交互,跳过确认
   function autoPushNow() {
     if (pushProcess.running || root.cliPath === "")
       return
@@ -213,16 +227,20 @@ BarWidget {
     return Model.shellQuote(root.cliPath)
   }
 
-  function installGh() {
-    root.runInTerminal("omarchy pkg add github-cli")
-  }
-
   function login() {
     root.runInTerminal(root.quotedCli() + " login")
   }
 
   function setup() {
     root.runInTerminal(root.quotedCli() + " setup")
+  }
+
+  function openConflicts() {
+    root.runInTerminal(root.quotedCli() + " conflicts")
+  }
+
+  function runDoctor() {
+    root.runInTerminal(root.quotedCli() + " doctor")
   }
 
   function viewLog() {
@@ -264,6 +282,14 @@ BarWidget {
     return files.length ? files : []
   }
 
+  function openFile(rel) {
+    var home = Quickshell.env("HOME") || ""
+    var clean = String(rel || "")
+    if (!root.bar || typeof root.bar.run !== "function" || home === "" || clean === "" || clean.indexOf("..") !== -1 || clean.charAt(0) === "/")
+      return
+    root.bar.run("omarchy-launch-editor " + Model.shellQuote(home + "/" + clean))
+  }
+
   function openChanges() {
     var home = Quickshell.env("HOME") || ""
     var files = root.changedFiles()
@@ -271,14 +297,18 @@ BarWidget {
       return
     var parts = []
     var limit = Math.min(files.length, 10)
-    for (var i = 0; i < limit; i++)
-      parts.push(Model.shellQuote(home + "/" + String(files[i])))
-    root.bar.run("code " + parts.join(" "))
+    for (var i = 0; i < limit; i++) {
+      var rel = String(files[i])
+      if (rel.indexOf("..") === -1 && rel.charAt(0) !== "/")
+        parts.push(Model.shellQuote(home + "/" + rel))
+    }
+    if (parts.length > 0)
+      root.bar.run("omarchy-launch-editor " + parts.join(" "))
   }
 
   function editScope() {
     var home = Quickshell.env("HOME") || ""
-    if (!root.bar || typeof root.bar.run !== "function")
+    if (!root.bar || typeof root.bar.run !== "function" || home === "")
       return
     root.bar.run("omarchy-launch-editor " + Model.shellQuote(home + "/.config/omarsync/scope"))
   }
@@ -305,6 +335,11 @@ BarWidget {
     root.persistSettings({ refreshIntervalSec: next })
   }
 
+  function setLanguage(lang) {
+    var next = (lang === "zh" || lang === "en") ? lang : ""
+    root.persistSettings({ language: next })
+  }
+
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
@@ -329,6 +364,13 @@ BarWidget {
   }
 
   Timer {
+    id: localStatusDeadline
+    interval: root.localStatusDeadlineMs
+    repeat: false
+    onTriggered: root.expireProcess(localStatusProcess, "local status timed out")
+  }
+
+  Timer {
     id: statusDeadline
     interval: root.statusDeadlineMs
     repeat: false
@@ -340,6 +382,34 @@ BarWidget {
     interval: root.pushDeadlineMs
     repeat: false
     onTriggered: root.expireProcess(pushProcess, "push timed out")
+  }
+
+  Process {
+    id: localStatusProcess
+    running: false
+    clearEnvironment: true
+    stdout: StdioCollector {
+      waitForEnd: true
+      onDataChanged: {
+        if (text.length > root.outputLimit)
+          root.expireProcess(localStatusProcess, "status output exceeded the limit")
+      }
+      onStreamFinished: root.applyStatus(text)
+    }
+    stderr: StdioCollector {
+      id: localStatusErr
+      waitForEnd: true
+      onDataChanged: {
+        if (text.length > root.outputLimit)
+          root.expireProcess(localStatusProcess, "status output exceeded the limit")
+      }
+    }
+    onExited: function(exitCode, exitStatus) {
+      localStatusDeadline.stop()
+      var message = root.boundedText(localStatusErr.text).trim()
+      if (exitCode !== 0 && message !== "" && !root.statusAborted)
+        root.statusError = message
+    }
   }
 
   Process {
@@ -400,6 +470,8 @@ BarWidget {
   }
 
   Component.onDestruction: {
+    if (localStatusProcess.running)
+      localStatusProcess.signal(9)
     if (statusProcess.running)
       statusProcess.signal(9)
     if (pushProcess.running)
@@ -446,25 +518,25 @@ BarWidget {
     dimmed: root.icon.dimmed
     active: root.icon.alert
     tooltipText: {
-      var line = root.version !== "" ? ("Omarsync " + root.version) : "Omarsync"
+      var line = root.version !== "" ? ("Omarsync " + Model.plainText(root.version, 32)) : "Omarsync"
       if (root.busy)
         return line + " · working…"
-      var sentence = Model.statusSentence(root.status)
-      if (root.icon.label === "last command failed")
-        sentence = "Last command failed: " + String(root.statusError).split("\n")[0]
+      var sentence = Model.plainText(Model.statusSentence(root.status))
+      if (root.statusError !== "")
+        sentence = "Issue: " + Model.plainText(String(root.statusError).split("\n")[0], 140)
       var hint = "\nLeft: panel · Middle: push · Right: scan now"
       var when = root.status.lastPush && root.status.lastPush.time
         ? Model.relativeTime(root.status.lastPush.time)
         : ""
       if (when !== "")
-        return line + " · " + sentence + " · last push " + when + hint
+        return line + " · " + sentence + " · last push " + Model.plainText(when, 40) + hint
       return line + " · " + sentence + hint
     }
 
     RotationAnimation on textRotation {
       from: 0
       to: 360
-      duration: 1200
+      duration: Style.duration(1200)
       loops: Animation.Infinite
       running: root.busy
     }

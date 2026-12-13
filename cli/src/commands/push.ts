@@ -1,22 +1,25 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 
+import { ensureDotfilesConnected, publishDotfiles, readPushFileDiff } from "../lib/dotfiles-sync";
 import { openInEditor } from "../lib/editor";
 import { isDir } from "../lib/exec";
 import { git, gitCapture, gitOut } from "../lib/git";
-import { die, log } from "../lib/log";
+import { die, log, readTextFile } from "../lib/log";
 import { collectInto } from "../lib/meta";
 import * as mise from "../lib/mise";
 import { discardRemoteScope, ensureIdentity, notify } from "../lib/omarchy";
-import { ensureDotfilesRepo } from "./init";
-import { executeStatus } from "./status";
 import { configGet, paths } from "../lib/paths";
-import { readTextFile } from "../lib/log";
 import { readScope, reconcile } from "../lib/scope";
 import { ensurePushSigner, preparePushBranch, requireTrustedRemoteTip, signReviewedTip } from "../lib/trust";
 import { confirm, hostnameSafe, iso8601 } from "../lib/util";
+import { executeStatus } from "./status";
 
-// push:对齐 track → 手动存检查点 → 元数据签名提交 → 发布 mise 历史。
-// 按 SYNC_FLOW:发布前展示 mise dot diff 预览,人工 y 确认才推。对应旧版 cmd_push。
+// push 事务顺序:
+//   1. 对齐 scope 并先在 save() 前采集真实文件 diff + 预演元数据 diff
+//   2. 人工审阅并确认 (--yes 自动推送不弹编辑器)
+//   3. 保存 mise 检查点 → 先推送 dotfiles 分支并硬核验无冲突/已到达远端
+//   4. 再写入 omarsync.json(miseHead)、验证远端 main 签名、签名提交并 push main
+//   5. 以 assumeLockHeld=true 刷新 status.json(避免自锁假阴性)
 
 function requireMirror(): string {
     if (!isDir(`${paths.mirrorDir}/.git`)) {
@@ -34,7 +37,6 @@ function headTree(mirror: string): string | undefined {
     return gitOut(["-C", mirror, "rev-parse", "--verify", "--quiet", "HEAD^{tree}"]);
 }
 
-/** 合并结果和已确认的树不同时,自动推送退回;手动推送必须再审一遍才允许签名。 */
 async function reviewMergedTree(mirror: string, reviewedCommit: string, reviewedTree: string, skipConfirm: boolean): Promise<string> {
     const finalTree = headTree(mirror);
 
@@ -88,41 +90,23 @@ export async function executePush(skipConfirm = false): Promise<void> {
     ensureIdentity(mirror);
     preparePushBranch(mirror, branch);
 
-    // 文件同步:对齐 track 集合,保存检查点,记录历史头
-    let miseHead: string | undefined;
+    let fileDiffBeforeSave = "";
 
     if (mise.available()) {
-        ensureDotfilesRepo();
-
-        if (!mise.originConnected()) {
-            die("mise dot origin 未连接,所以 dotfiles 分支没有更新");
-        }
-
         reconcile(readScope(paths.scopeFile));
-
-        const saved = mise.save();
-
-        if (saved === undefined) {
-            die("mise dot save 失败");
-        }
-
-        if (saved) {
-            log.info("mise dot 检查点已保存");
-        }
-
-        miseHead = mise.headSnapshot();
+        fileDiffBeforeSave = readPushFileDiff();
     } else {
         log.warn("mise 未安装;只推元数据。运行: omarchy pkg add mise");
     }
 
-    // 推之前先看这次要发布什么:元数据完整 diff + 文件差异,
-    // 汇总写进 pending-push.diff 并用用户的编辑器打开审阅
-    collectInto(mirror, miseHead);
+    // 先做元数据预采集(不写入最终 miseHead)以便展示完整元数据 diff
+    const previewMiseHead = mise.available() ? mise.headSnapshot() : undefined;
+
+    collectInto(mirror, previewMiseHead);
     git(["-C", mirror, "add", "-A"]);
 
     const metaStat = gitCapture(["-C", mirror, "diff", "--cached", "--stat"]).out;
     const metaDiff = gitCapture(["-C", mirror, "diff", "--cached", "--color=never"]).out;
-    const miseDiff = mise.available() ? mise.diff().out : "";
 
     if (/\S/.test(metaStat)) {
         log.info("元数据变化:");
@@ -134,45 +118,110 @@ export async function executePush(skipConfirm = false): Promise<void> {
         log.info("元数据无变化");
     }
 
-    let review = "";
+    if (/\S/.test(fileDiffBeforeSave)) {
+        const diffLines = fileDiffBeforeSave.split("\n");
 
-    if (/\S/.test(metaDiff)) {
-        review += `===== 元数据 diff(omarchy-config)=====\n${metaDiff}\n`;
-    }
+        log.info(`文件差异(${diffLines.length} 行):`);
 
-    if (/\S/.test(miseDiff)) {
-        log.info("文件差异(mise dot diff):");
-
-        for (const line of miseDiff.split("\n")) {
+        for (const line of diffLines.slice(0, 40)) {
             log.info(`  ${line}`);
         }
 
-        review += `===== 文件 diff(dotfiles 分支)=====\n${miseDiff}\n`;
+        if (diffLines.length > 40) {
+            log.info(`  ... (完整 diff 共 ${diffLines.length} 行,已在审阅文件里展示)`);
+        }
+    } else {
+        log.info("文件无变化");
     }
 
-    if (review !== "") {
-        mkdirSync(paths.stateDir, { recursive: true });
+    // 仅人工交互 push 打开编辑器审阅;--yes 自动推送绝不弹出 GUI 编辑器
+    if (!skipConfirm) {
+        let review = "";
 
-        const reviewFile = `${paths.stateDir}/pending-push.diff`;
+        if (/\S/.test(metaDiff)) {
+            review += `===== 元数据 diff(omarchy-config) =====\n${metaDiff}\n`;
+        }
 
-        writeFileSync(reviewFile, review);
-        log.info(`完整 diff 已写入 ${reviewFile}`);
-        openInEditor([reviewFile]);
+        if (/\S/.test(fileDiffBeforeSave)) {
+            review += `===== 文件 diff(dotfiles 分支) =====\n${fileDiffBeforeSave}\n`;
+        }
+
+        if (review !== "") {
+            mkdirSync(paths.stateDir, { recursive: true });
+
+            const reviewFile = `${paths.stateDir}/pending-push.diff`;
+
+            writeFileSync(reviewFile, review);
+            log.info(`完整 diff 已写入 ${reviewFile}`);
+            openInEditor([reviewFile]);
+        }
+
+        if (!(await confirm("发布这份快照到远程仓库?"))) {
+            if (headTree(mirror)) {
+                git(["-C", mirror, "reset", "--quiet"]);
+                git(["-C", mirror, "checkout", "--quiet", "--", "."]);
+            } else {
+                git(["-C", mirror, "rm", "-rf", "--cached", "--quiet", "."]);
+            }
+
+            die("已取消,未推送");
+        }
     }
 
-    // 发布默认要人工确认;--yes 只给面板的自动推送用
-    if (!skipConfirm && !(await confirm("发布这份快照到远程仓库?"))) {
-        die("已取消,未推送");
+    // 保存检查点 → 先发布 dotfiles 分支并硬校验(确保远端确实拥有 miseHead 后再写 main)
+    let miseHead: string | undefined;
+
+    if (mise.available()) {
+        const saved = mise.save();
+
+        if (saved === undefined) {
+            die("mise dot save 失败");
+        }
+
+        if (saved) {
+            log.ok("mise dot 检查点已保存");
+        }
+
+        const checkpoint = mise.headCheckpoint();
+
+        miseHead = checkpoint?.snapshot;
+
+        const conn = ensureDotfilesConnected();
+
+        if (!conn.ok) {
+            die(`无法连接 dotfiles 分支: ${conn.out}`);
+        }
+
+        const published = publishDotfiles(checkpoint?.commit, miseHead);
+
+        if (!published.ok) {
+            log.warn(`dotfiles 发布中止: ${published.out}`);
+
+            if (published.conflicts.length > 0) {
+                log.warn("运行 `omarsync conflicts` 解决冲突后再 push");
+            }
+
+            await executeStatus({ json: false, localOnly: true, assumeLockHeld: true });
+            process.exitCode = 1;
+
+            return;
+        }
+
+        log.ok("mise dot 历史已发布并通过远端核验");
     }
+
+    // 用最终落到远端的 miseHead 重写元数据并签名提交
+    collectInto(mirror, miseHead);
+    git(["-C", mirror, "add", "-A"]);
 
     if (gitCapture(["-C", mirror, "diff", "--cached", "--quiet"]).ok) {
-        log.info("没有要提交的本地变化");
+        log.info("没有要提交的本地元数据变化");
     } else {
         if (!git(["-C", mirror, "commit", "-S", "-m", `sync from ${hostnameSafe()} @ ${iso8601()}`])) {
             die("本地提交签名失败,未推送");
         }
 
-        log.info("已提交本地变化");
+        log.info("已提交本地元数据变化");
     }
 
     const reviewedCommit = gitOut(["-C", mirror, "rev-parse", "--verify", "--quiet", "HEAD"]);
@@ -182,9 +231,8 @@ export async function executePush(skipConfirm = false): Promise<void> {
         die("无法读取已审阅的提交");
     }
 
-    // 先取回远程尖端并验签,再变基。变基对象是刚刚验过的那个提交,而不是可能又往前走的分支名。
     if (remoteHasBranch(mirror, branch)) {
-        if (!git(["-C", mirror, "fetch", "--quiet", "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`])) {
+        if (!git(["-C", mirror, "fetch", "--quiet", "--no-tags", "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`])) {
             die("fetch 失败,未合并也未签名");
         }
 
@@ -204,7 +252,6 @@ export async function executePush(skipConfirm = false): Promise<void> {
         }
     }
 
-    // rebase 可能把远程的 scope 文件带回来;它不是策略
     discardRemoteScope(mirror);
 
     if (!gitCapture(["-C", mirror, "diff", "--cached", "--quiet"]).ok) {
@@ -222,25 +269,8 @@ export async function executePush(skipConfirm = false): Promise<void> {
         die("git push 失败");
     }
 
-    log.info(`已推送 ${branch}`);
-
-    // 元数据先行,然后发布 mise 历史(顺序保证签名提交记录的 miseHead 已存在)
-    if (mise.available()) {
-        const { ok, out } = mise.sync(false);
-
-        if (!ok) {
-            log.warn(`mise dot sync 失败: ${out}`);
-            log.warn("解决冲突: mise dot conflicts / mise dot pull --take-remote <path>");
-            process.exitCode = 1;
-            executeStatus(false);
-
-            return;
-        }
-
-        log.info("mise dot 历史已发布");
-    }
-
+    log.ok(`已推送 ${branch}`);
     notify("omarsync", `已推送 ${configGet("REPO", readTextFile) ?? ""}`);
-    // 面板只看 status.json。终端里的 push 不会自己结束那个进程,所以这里重写状态。
-    executeStatus(false);
+
+    await executeStatus({ json: false, localOnly: true, assumeLockHeld: true });
 }

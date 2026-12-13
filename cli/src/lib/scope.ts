@@ -6,16 +6,14 @@ import { die, log, readTextFile } from "./log";
 import * as mise from "./mise";
 import { paths } from "./paths";
 
-// scope 解析、安全校验,以及 scope → mise dot 跟踪条目的幂等对齐(reconcile)。
-// scope(~/.config/omarsync/scope)是唯一事实来源,且只信本机这份;
-// 同步仓库里的同名文件永远被丢弃。1:1 移植自 common.lua 与 scopemap.lua。
+// scope 解析、安全校验、以及 scope → mise dot 跟踪条目的幂等对齐(reconcile)。
+// scope(~/.config/omarsync/scope)是唯一事实来源,且只信本机这份;同步仓库里的同名文件永远被丢弃。
 
 export interface ScopeEntry {
     readonly rel: string;
     readonly excludes: string[];
 }
 
-/** 禁用的相对路径:秘密目录与循环依赖目录 */
 const BANNED_PATHS = [
     ".ssh",
     ".config/gh",
@@ -33,16 +31,13 @@ const BANNED_PATHS = [
     ".local/state/omarsync",
     ".config/doubao-murmur",
     ".var",
-    // mise 自身的配置与状态:同步它们会循环
     ".config/mise",
     ".local/share/mise",
     ".local/state/mise",
 ] as const;
 
-/** 插件目录含可执行代码,只能走签名快照路径,不允许被 scope 直接命名 */
 const PLUGINS_REL = ".config/omarchy/plugins";
 
-/** 凭证类文件名(按 basename 拦) */
 function bannedBasename(base: string): boolean {
     return (
         base.startsWith("id_rsa") ||
@@ -53,6 +48,37 @@ function bannedBasename(base: string): boolean {
         base.endsWith(".pem") ||
         base.endsWith(".key")
     );
+}
+
+/** 仅返回 boolean 的安全判定(供隔离树提取逐路径过滤使用) */
+export function isSafeHomeRel(rel: string): boolean {
+    if (rel === "" || rel === "." || rel === ".." || rel.startsWith("/") || rel.includes("..") || rel.includes("\n") || rel.includes("\0")) {
+        return false;
+    }
+
+    const parts = rel.split("/");
+
+    if (parts.some((p) => p === "" || p === "." || p === ".." || p === ".git" || p === "node_modules")) {
+        return false;
+    }
+
+    if (rel === PLUGINS_REL || rel.startsWith(`${PLUGINS_REL}/`)) {
+        return false;
+    }
+
+    for (const banned of BANNED_PATHS) {
+        if (rel === banned || rel.startsWith(`${banned}/`)) {
+            return false;
+        }
+    }
+
+    const base = parts[parts.length - 1] ?? "";
+
+    if (base === ".env" || base.startsWith(".env.") || base.includes("-bak.") || bannedBasename(base)) {
+        return false;
+    }
+
+    return true;
 }
 
 export function assertSafeRel(rel: string): void {
@@ -93,7 +119,6 @@ export function assertSafeRel(rel: string): void {
     }
 }
 
-/** 确保本机 scope 文件存在;不存在则从仓库自带示例复制 */
 export function ensureLocalScope(root: string): void {
     if (isFile(paths.scopeFile)) {
         return;
@@ -104,7 +129,6 @@ export function ensureLocalScope(root: string): void {
     chmodSync(paths.scopeFile, 0o644);
 }
 
-/** 解析 scope 文件;非法路径直接 die */
 export function readScope(file: string): ScopeEntry[] {
     const data = readTextFile(file);
 
@@ -138,32 +162,97 @@ export function readScope(file: string): ScopeEntry[] {
     return entries;
 }
 
+function globToRegExp(glob: string): RegExp {
+    let regex = "^";
+
+    for (let i = 0; i < glob.length; i++) {
+        const ch = glob[i]!;
+
+        if (ch === "*") {
+            if (glob[i + 1] === "*") {
+                regex += ".*";
+                i++;
+            } else {
+                regex += "[^/]*";
+            }
+        } else if (ch === "?") {
+            regex += "[^/]";
+        } else if ("\\.^$+{}()|[]".includes(ch)) {
+            regex += `\\${ch}`;
+        } else {
+            regex += ch;
+        }
+    }
+
+    return new RegExp(`${regex}$`);
+}
+
+/** 判定某个相对于 $HOME 的文件路径是否被本机 scope 覆盖且不被排除规则挡住 */
+export function scopeAllowsRel(entries: readonly ScopeEntry[], rel: string): boolean {
+    if (!isSafeHomeRel(rel)) {
+        return false;
+    }
+
+    for (const entry of entries) {
+        if (rel !== entry.rel && !rel.startsWith(`${entry.rel}/`)) {
+            continue;
+        }
+
+        const sub = rel === entry.rel ? "" : rel.slice(entry.rel.length + 1);
+        let excluded = false;
+
+        for (const pattern of entry.excludes) {
+            if (pattern.endsWith("/")) {
+                const dir = pattern.slice(0, -1);
+
+                if (sub === dir || sub.startsWith(`${dir}/`) || (!dir.includes("/") && sub.split("/").slice(0, -1).includes(dir))) {
+                    excluded = true;
+                    break;
+                }
+            } else if (pattern.includes("/")) {
+                if (globToRegExp(pattern).test(sub)) {
+                    excluded = true;
+                    break;
+                }
+            } else {
+                const base = rel.split("/").pop() ?? "";
+
+                if (globToRegExp(pattern).test(base) || globToRegExp(pattern).test(sub)) {
+                    excluded = true;
+                    break;
+                }
+            }
+        }
+
+        if (!excluded) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 // ===== reconcile:scope → mise dot 跟踪条目 =====
 
-/** 恒排除:.git、node_modules、信任目录、插件目录(兜底,scope 排除可能丢失) */
 const CONST_EXCLUDES = [
     "**/.git/**",
     "**/.git",
     "**/node_modules/**",
     "**/node_modules",
-    // 应用把 API key 放在配置旁边的 .env 里。任何 scope 都不同步。
     "**/.env",
     "**/.env.*",
     "~/.config/omarsync/**",
     "~/.config/omarsync",
     "~/.config/omarchy/plugins/**",
     "~/.config/omarchy/plugins",
-    // 各机器本地备份文件(形如 xxx.<主机名>-bak.<时间戳>),永不随同步走
     "**/*-bak.*",
 ] as const;
 
-/** rsync 风格排除模式 → 路径限定的 glob 列表 */
 function patternToGlobs(root: string, pattern: string): string[] {
     const globs: string[] = [];
     const base = `~/${root}`;
 
     if (pattern.endsWith("/")) {
-        // 目录模式:plugins/
         const dir = pattern.slice(0, -1);
 
         globs.push(`${base}/${dir}/**`, `${base}/${dir}`);
@@ -172,17 +261,14 @@ function patternToGlobs(root: string, pattern: string): string[] {
             globs.push(`${base}/**/${dir}/**`, `${base}/**/${dir}`);
         }
     } else if (pattern.includes("/")) {
-        // 带路径的模式只匹配根部
         globs.push(`${base}/${pattern}`);
     } else {
-        // 裸名字匹配任意层级
         globs.push(`${base}/${pattern}`, `${base}/**/${pattern}`);
     }
 
     return globs;
 }
 
-/** reconcile 之后应当存在的全部排除 glob(集合) */
 export function desiredExcludes(entries: readonly ScopeEntry[]): Set<string> {
     const set = new Set<string>(CONST_EXCLUDES);
 
@@ -197,8 +283,7 @@ export function desiredExcludes(entries: readonly ScopeEntry[]): Set<string> {
     return set;
 }
 
-/** 幂等对齐:track 集合 = scope 条目;排除集合 = desiredExcludes。
- *  omarsync 拥有这台机器的 mise dot 配置;scope 之外的手动 track 会被 untrack。 */
+/** 幂等对齐(只调 1 次 pathsSnapshot 替代旧版 4 次子进程) */
 export function reconcile(entries: readonly ScopeEntry[]): void {
     if (!mise.available()) {
         die("mise 未安装。运行: omarchy pkg add mise");
@@ -209,9 +294,7 @@ export function reconcile(entries: readonly ScopeEntry[]): void {
     }
 
     const desired = desiredExcludes(entries);
-    // 先落下排除规则再 track。mise track 会立刻写基线检查点,
-    // 晚加的 .env / .git 排除来不及挡住第一次保存。
-    const have = new Set(mise.currentExcludes());
+    const { tracked: trackedNow, excludes: have } = mise.pathsSnapshot();
 
     for (const glob of desired) {
         if (!have.has(glob) && !mise.excludeAdd(glob)) {
@@ -220,7 +303,6 @@ export function reconcile(entries: readonly ScopeEntry[]): void {
     }
 
     const wanted = new Set(entries.map((entry) => entry.rel));
-    const trackedNow = mise.trackedRels();
 
     for (const rel of wanted) {
         if (!trackedNow.has(rel)) {
@@ -232,8 +314,7 @@ export function reconcile(entries: readonly ScopeEntry[]): void {
         }
     }
 
-    // untrack scope 之外的条目
-    for (const rel of mise.trackedRels()) {
+    for (const rel of trackedNow) {
         if (!wanted.has(rel)) {
             if (mise.untrack(rel)) {
                 log.info(`untracked ${rel}(不在 scope 里)`);
@@ -243,8 +324,7 @@ export function reconcile(entries: readonly ScopeEntry[]): void {
         }
     }
 
-    // 不再需要的排除规则最后再删,避免 track 期间少一层保护
-    for (const glob of mise.currentExcludes()) {
+    for (const glob of have) {
         if (!desired.has(glob) && !mise.excludeDel(glob)) {
             log.warn(`移除排除规则失败 ${glob}`);
         }

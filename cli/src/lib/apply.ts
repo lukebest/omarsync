@@ -2,22 +2,20 @@ import { mkdirSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname } from "node:path";
 
+import { fetchDotfilesForApply, previewDotfilesDiff, restoreSignedSnapshot } from "./dotfiles-sync";
 import { openInEditor } from "./editor";
 import { capture, exists, isDir, isFile, isLink, mktempDir, realpath, resolveTool, rmrf } from "./exec";
 import { gitCapture, gitOut } from "./git";
-import { refreshUserServices, listHooks, runHooks } from "./hooks";
+import { listHooks, refreshUserServices, runHooks } from "./hooks";
 import { die, log, readTextFile } from "./log";
-import * as mise from "./mise";
-import { omarchy, omarchyShell, rsync, BACKUP_KEEP, dotBranch, dotOriginUrl } from "./omarchy";
+import { BACKUP_KEEP, omarchy, omarchyShell, rsync } from "./omarchy";
 import { installMissingPackages } from "./packages";
 import { paths } from "./paths";
 import { installMissingPlugins } from "./plugins";
 import { readScope } from "./scope";
 import { appliedStampFile, isFullSha } from "./trust";
 
-// apply 编排:备份 → mise dot pull(文件)→ 主题/壁纸 → 包/插件/hooks。
-// 文件的写入由 mise 负责(自带保护检查点与 undo);这里保留本机备份作为第二道保险。
-// 1:1 移植自 src/apply.lua。
+// apply 编排:备份 → 签名校验下的文件恢复 → 主题/壁纸 → 包/插件/hooks。
 
 const HOME = homedir();
 
@@ -35,10 +33,11 @@ export function pruneBackups(): void {
     }
 }
 
-/** 按 scope 备份 $HOME 的现有文件(在 mise pull 覆盖之前) */
+/** 按 scope 备份 $HOME 的现有文件(在覆盖之前) */
 export function backupTree(): string {
-    const date = resolveTool("date");
-    const stamp = (date ? capture(date, ["+%Y%m%d-%H%M%S"]).stdout.trim() : "") || "unknown";
+    const now = new Date();
+    const pad = (n: number): string => String(n).padStart(2, "0");
+    const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
     const dest = `${paths.backupDir}/${stamp}`;
 
     for (const entry of readScope(paths.scopeFile)) {
@@ -77,8 +76,6 @@ export function backupTree(): string {
     return dest;
 }
 
-/** 应用主题与壁纸(在线模式调用 omarchy;OMARSYNC_SKIP_LIVE=1 时只写状态文件)。
- *  在线的 `omarchy theme set` 会跑 ~/.config/omarchy/hooks,所以不可信的 apply 跳过它。 */
 export function applyCurrent(mirror: string, withExec: boolean): boolean {
     const theme = (readTextFile(`${mirror}/current/theme.name`) ?? "").replaceAll(/\s+/g, "");
     const background = (readTextFile(`${mirror}/current/background`) ?? "").replaceAll(/\s+/g, "");
@@ -143,7 +140,6 @@ export function applyCurrent(mirror: string, withExec: boolean): boolean {
     return !failed;
 }
 
-/** 清洗后的进程不携带 HYPRLAND_INSTANCE_SIGNATURE;从 /run/user/<uid>/hypr 下唯一的会话目录推导 */
 function hyprInstanceSignature(): string | undefined {
     const runtime = process.env["XDG_RUNTIME_DIR"] ?? "";
 
@@ -219,7 +215,6 @@ export function assertPinned(mirror: string, sha: string): void {
 
 const HOOKS_REL = ".config/omarchy/hooks";
 
-/** 不可信的 apply 不能把快照里的 Omarchy hooks 落到磁盘。先拷走本机原样,pull 之后放回去。 */
 function stashOmarchyHooks(): { tmp: string; existed: boolean } {
     const src = `${HOME}/${HOOKS_REL}`;
     const existed = exists(src) || isLink(src);
@@ -253,46 +248,12 @@ function restoreOmarchyHooks(stash: { tmp: string; existed: boolean }): void {
     log.info("已跳过 Omarchy hooks,保留本机原样");
 }
 
-/** 另一台机器往往还没跑过 setup,mise 没有 origin。先连上再抓取。连接用 manual,不在这里发布本机历史。 */
 export function prepareDotfiles(): boolean {
-    if (!mise.available()) {
-        log.warn("mise 未安装;跳过 dotfiles。运行: omarchy pkg add mise");
-
-        return false;
-    }
-
-    const url = dotOriginUrl();
-    const branch = dotBranch();
-    const already = mise.originMatches(url, branch);
-    const connected = mise.connect(url, branch);
-
-    if (!connected.ok) {
-        log.warn(`无法连接 mise dot origin ${url === "" ? "(未配置)" : url}`);
-
-        if (connected.out.trim() !== "") {
-            log.warn(connected.out);
-        }
-
-        return false;
-    }
-
-    if (!already) {
-        log.info(`已连接 mise dot origin ${url} 分支 ${branch}`);
-    }
-
-    const fetch = mise.sync(true);
-
-    if (!fetch.ok) {
-        log.warn(`mise fetch 失败: ${fetch.out}`);
-
-        return false;
-    }
-
-    return true;
+    return fetchDotfilesForApply(undefined);
 }
 
-/** 签名提交记录的文件树。不是分支尖端。 */
-function signedMiseHead(mirror: string): string | undefined {
+/** 签名提交记录的文件树哈希(不是分支尖端) */
+export function signedMiseHead(mirror: string): string | undefined {
     const raw = readTextFile(`${mirror}/omarsync.json`);
 
     if (!raw) {
@@ -301,53 +262,35 @@ function signedMiseHead(mirror: string): string | undefined {
 
     try {
         const data = JSON.parse(raw) as { miseHead?: unknown };
-        const head = data.miseHead;
+        const head = typeof data.miseHead === "string" ? data.miseHead : undefined;
 
-        return isFullSha(typeof head === "string" ? head : undefined) ? head : undefined;
+        return isFullSha(head) ? head : undefined;
     } catch {
         return undefined;
     }
 }
 
-/**
- * 文件同步钉在签名的 miseHead 上。
- * dotfiles 分支谁都能推,不能拿它的尖端覆盖文件后再跑 omarchy theme set。
- */
-export function syncDotfiles(mirror: string): boolean {
-    if (!prepareDotfiles()) {
-        return false;
-    }
-
+export function syncDotfiles(mirror: string, withExec = true): boolean {
     const snapshot = signedMiseHead(mirror);
 
-    if (!snapshot) {
-        log.warn("签名提交没有 miseHead;拒绝应用可变的 dotfiles 分支");
+    if (!fetchDotfilesForApply(snapshot)) {
+        if (!snapshot) {
+            log.warn("签名提交没有 miseHead;拒绝应用可变的 dotfiles 分支");
+        }
 
         return false;
     }
 
-    const commit = mise.commitForSnapshot(snapshot);
-
-    if (!commit) {
-        log.warn(`已抓取的历史里没有签名的 miseHead ${snapshot};拒绝应用分支尖端`);
-
-        return false;
-    }
-
-    log.info(`按签名的 miseHead ${snapshot} 恢复文件`);
-
-    const rolled = mise.rollbackTo(commit);
-
-    if (!rolled.ok) {
-        log.warn(`mise rollback 失败: ${rolled.out}`);
-
-        return false;
-    }
-
-    return true;
+    return restoreSignedSnapshot(snapshot, withExec);
 }
 
-export function applyMirror(mirror: string, withPackages: boolean, sha: string, withExec: boolean): boolean {
+export interface ApplyResult {
+    readonly filesOk: boolean;
+    readonly allOk: boolean;
+    readonly warnings: readonly string[];
+}
+
+export function applyMirror(mirror: string, withPackages: boolean, sha: string, withExec: boolean): ApplyResult {
     assertPinned(mirror, sha);
     log.info(`激活 commit ${sha}`);
 
@@ -355,13 +298,12 @@ export function applyMirror(mirror: string, withPackages: boolean, sha: string, 
 
     log.info(`已备份现有文件到 ${backup}`);
 
-    let failed = false;
+    const warnings: string[] = [];
     const hooksStash = withExec ? undefined : stashOmarchyHooks();
-
-    const filesOk = syncDotfiles(mirror);
+    const filesOk = syncDotfiles(mirror, withExec);
 
     if (!filesOk) {
-        failed = true;
+        warnings.push("配置文件未能恢复到签名记录的 miseHead");
     }
 
     if (hooksStash) {
@@ -370,7 +312,7 @@ export function applyMirror(mirror: string, withPackages: boolean, sha: string, 
 
     if (filesOk) {
         if (!applyCurrent(mirror, withExec)) {
-            failed = true;
+            warnings.push("主题或壁纸应用出现警告");
         }
     } else {
         log.info("已跳过主题切换;文件没有对上签名的 miseHead");
@@ -380,54 +322,54 @@ export function applyMirror(mirror: string, withPackages: boolean, sha: string, 
 
     if (withPackages) {
         if (!installMissingPackages(mirror)) {
-            failed = true;
+            warnings.push("部分软件包安装失败");
         }
     } else {
         log.info("跳过官方包安装");
     }
 
     if (!installMissingPlugins(mirror, withExec)) {
-        failed = true;
+        warnings.push("部分插件安装失败");
     }
 
     if (withExec) {
         if (!refreshUserServices()) {
-            failed = true;
+            warnings.push("部分用户服务重启失败");
         }
     } else {
         log.info("已跳过用户服务启动");
     }
 
     if (!runHooks(mirror, withExec)) {
-        failed = true;
+        warnings.push("部分 post-apply hook 执行失败");
     }
 
     assertPinned(mirror, sha);
     pruneBackups();
 
-    return !failed;
+    return { filesOk, allOk: filesOk && warnings.length === 0, warnings };
 }
 
-/** 合并前审查:显示自上次应用以来元数据仓库里的全部更改(只读) */
-export function showChanges(mirror: string, sha: string): void {
+/** 合并前审查:收集自上次应用以来的元数据 diff 与文件 diff */
+export function showChanges(mirror: string, sha: string): string {
     const applied = (readTextFile(appliedStampFile()) ?? "").trim();
 
     if (!isFullSha(applied)) {
         log.info("没有应用过的 commit;这份快照将整体应用");
 
-        return;
+        return "";
     }
 
     if (applied === sha) {
         log.info("这台机器已经应用过这个 commit");
 
-        return;
+        return "";
     }
 
     if (!gitCapture(["-C", mirror, "cat-file", "-e", `${applied}^{commit}`]).ok) {
         log.info(`上次应用的 commit ${applied} 不在镜像里;无法 diff`);
 
-        return;
+        return "";
     }
 
     log.info(`自上次应用的 commit ${applied.slice(0, 12)} 以来的更改:`);
@@ -450,8 +392,6 @@ export function showChanges(mirror: string, sha: string): void {
         log.info("  (元数据无变化)");
     }
 
-    // 关键文本文件给出完整 diff,必须能逐行看到改了什么;
-    // 同时汇总写进 pending-apply.diff 并用用户的编辑器打开审阅
     let review = "";
 
     for (const file of ["plugins.json", "packages/pacman.txt", "packages/flatpak.txt", "current/theme.name", "current/background"]) {
@@ -463,16 +403,10 @@ export function showChanges(mirror: string, sha: string): void {
         }
     }
 
-    if (review !== "") {
-        const reviewFile = `${paths.stateDir}/pending-apply.diff`;
-
-        writeFileSync(reviewFile, `自 ${applied} 到 ${sha} 的元数据更改\n\n${review}`);
-        log.info(`完整 diff 已写入 ${reviewFile}`);
-        openInEditor([reviewFile]);
-    }
+    return review;
 }
 
-export function previewApply(mirror: string, sha: string, withExec: boolean): void {
+export function previewApply(mirror: string, sha: string, withExec: boolean, metaReview = ""): void {
     log.info(`commit ${sha}`);
     log.info("文件(mise dot 跟踪):");
 
@@ -481,20 +415,46 @@ export function previewApply(mirror: string, sha: string, withExec: boolean): vo
     }
 
     const snapshot = signedMiseHead(mirror);
-    const pinned = snapshot ? mise.commitForSnapshot(snapshot) : undefined;
+    let fileReview = "";
 
-    if (pinned && snapshot) {
+    if (snapshot) {
+        const { summary, patch } = previewDotfilesDiff(snapshot);
+
         log.info(`文件将恢复到签名的 miseHead ${snapshot}`);
 
-        const { out } = mise.rollbackTo(pinned, true);
-
-        if (/\S/.test(out)) {
-            for (const line of out.split("\n")) {
+        if (/\S/.test(summary)) {
+            for (const line of summary.split("\n")) {
                 log.info(`  ${line}`);
             }
+        } else {
+            log.info("  (未能生成预览摘要,写入前会按签名树校验)");
+        }
+
+        if (/\S/.test(patch)) {
+            fileReview = patch;
         }
     } else {
         log.info("没有签名的 miseHead;不会应用 dotfiles 分支");
+    }
+
+    let combined = "";
+
+    if (/\S/.test(metaReview)) {
+        combined += `===== 元数据 diff =====\n${metaReview}\n`;
+    }
+
+    if (/\S/.test(fileReview)) {
+        combined += `===== 文件 diff(dotfiles) =====\n${fileReview}\n`;
+    }
+
+    if (combined !== "") {
+        mkdirSync(paths.stateDir, { recursive: true });
+
+        const reviewFile = `${paths.stateDir}/pending-apply.diff`;
+
+        writeFileSync(reviewFile, combined);
+        log.info(`完整 diff 已写入 ${reviewFile}`);
+        openInEditor([reviewFile]);
     }
 
     const pac = readTextFile(`${mirror}/packages/pacman.txt`);

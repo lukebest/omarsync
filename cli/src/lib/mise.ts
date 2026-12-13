@@ -1,15 +1,14 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import { capture, isDir, resolveTool } from "./exec";
+import { capture, captureAsync, isDir, resolveTool } from "./exec";
 import { gitOut } from "./git";
 import { die, log } from "./log";
 import { assignments } from "./proxy";
 import { isFullSha } from "./trust";
 
 // mise dot 的封装:track/untrack/exclude/save/sync/pull/status/history。
-// 文件同步的全部传输都由 mise 负责(track 模式,原地跟踪,不建符号链接)。
-// 1:1 移植自 src/mise.lua。
+// 提供异步只读查询与过滤逻辑,彻底避免只读 status 污染检查点历史。
 
 export function available(): boolean {
     return resolveTool("mise") !== undefined;
@@ -25,29 +24,49 @@ function miseBin(): string {
     return bin;
 }
 
+export function historyRepo(): string {
+    return join(homedir(), ".local", "state", "mise", "history", "repo.git");
+}
+
 function miseCapture(args: readonly string[], mergeStderr = false): { ok: boolean; out: string } {
     const result = capture(miseBin(), ["dot", ...args], assignments());
 
     return { ok: result.code === 0, out: mergeStderr ? result.stdout + result.stderr : result.stdout };
 }
 
-/** mise dot 功能探测:status -J 能跑通即可 */
+async function miseCaptureAsync(
+    args: readonly string[],
+    mergeStderr = false,
+    timeoutMs = 60_000,
+): Promise<{ ok: boolean; out: string }> {
+    const result = await captureAsync(miseBin(), ["dot", ...args], assignments(), timeoutMs);
+
+    return { ok: result.code === 0, out: mergeStderr ? result.stdout + result.stderr : result.stdout };
+}
+
 export function featureOk(): boolean {
     return miseCapture(["status", "-J"]).ok;
+}
+
+export interface MiseHistorySync {
+    readonly origin?: unknown;
+    readonly branch?: unknown;
+    readonly pending_applications?: readonly unknown[];
+    readonly conflicts?: readonly unknown[];
+    readonly last_error?: unknown;
 }
 
 export interface MiseStatus {
     readonly edits?: readonly unknown[];
     readonly history?: {
-        readonly sync?: {
-            readonly origin?: unknown;
-            readonly branch?: unknown;
-        };
+        readonly enabled?: unknown;
+        readonly tracked_entries?: unknown;
+        readonly unsaved?: readonly unknown[];
+        readonly sync?: MiseHistorySync;
     };
     readonly [key: string]: unknown;
 }
 
-/** status -J;失败返回 undefined */
 export function status(): MiseStatus | undefined {
     const { ok, out } = miseCapture(["status", "-J"]);
 
@@ -57,6 +76,26 @@ export function status(): MiseStatus | undefined {
 
     try {
         return JSON.parse(out) as MiseStatus;
+    } catch {
+        return undefined;
+    }
+}
+
+export async function statusAsync(): Promise<MiseStatus | undefined> {
+    const bin = resolveTool("mise");
+
+    if (!bin) {
+        return undefined;
+    }
+
+    const res = await captureAsync(bin, ["dot", "status", "-J"], assignments(), 30_000);
+
+    if (res.code !== 0) {
+        return undefined;
+    }
+
+    try {
+        return JSON.parse(res.stdout) as MiseStatus;
     } catch {
         return undefined;
     }
@@ -81,26 +120,29 @@ function pathsJson(): MisePaths | undefined {
     }
 }
 
-/** 已跟踪的根路径集合(rel 相对 $HOME,不带 ~/ 前缀) */
-export function trackedRels(): Set<string> {
-    const result = new Set<string>();
+export function pathsSnapshot(): { tracked: Set<string>; excludes: Set<string> } {
     const data = pathsJson();
+    const tracked = new Set<string>();
 
     for (const entry of data?.entries ?? []) {
         if (typeof entry.path === "string") {
-            result.add(entry.path.replace(/^~\//, ""));
+            tracked.add(entry.path.replace(/^~\//, ""));
         }
     }
 
-    return result;
+    const excludes = new Set<string>(data?.exclude ?? []);
+
+    return { tracked, excludes };
 }
 
-/** 当前全局排除 glob 列表 */
+export function trackedRels(): Set<string> {
+    return pathsSnapshot().tracked;
+}
+
 export function currentExcludes(): string[] {
-    return [...(pathsJson()?.exclude ?? [])];
+    return [...pathsSnapshot().excludes];
 }
 
-/** track 一个路径(幂等;不存在的位置也能 track) */
 export function track(rel: string): boolean {
     return miseCapture(["track", "-y", `~/${rel}`]).ok;
 }
@@ -113,14 +155,18 @@ export function excludeAdd(glob: string): boolean {
     return miseCapture(["exclude", glob]).ok;
 }
 
-/** include 即移除一条排除规则 */
 export function excludeDel(glob: string): boolean {
     return miseCapture(["include", glob]).ok;
 }
 
-/** 保存检查点。返回 true(有新检查点)/false(无变化);失败返回 undefined */
-export function save(): boolean | undefined {
-    const { ok, out } = miseCapture(["save"], true);
+export function save(description?: string): boolean | undefined {
+    const args = ["save"];
+
+    if (description && description !== "") {
+        args.push("-d", description);
+    }
+
+    const { ok, out } = miseCapture(args, true);
 
     if (!ok) {
         return undefined;
@@ -129,41 +175,55 @@ export function save(): boolean | undefined {
     return !out.includes("nothing changed");
 }
 
-/** 最新检查点的 tree.snapshot(git 树哈希,跨机稳定);失败返回 undefined */
-export function headSnapshot(): string | undefined {
-    const { ok, out } = miseCapture(["history", "ls", "-J"]);
+/** 最新检查点的 commit 与 tree.snapshot */
+export function headCheckpoint(): { commit: string; snapshot: string } | undefined {
+    const { ok, out } = miseCapture(["history", "ls", "-J", "-n", "1"]);
 
     if (!ok) {
         return undefined;
     }
 
     try {
-        const data = JSON.parse(out) as { tree?: { snapshot?: string } }[];
+        const data = JSON.parse(out) as { commit?: string; tree?: { snapshot?: string } }[];
+        const commit = data[0]?.commit;
         const snapshot = data[0]?.tree?.snapshot;
 
-        return typeof snapshot === "string" ? snapshot : undefined;
+        if (isFullSha(commit) && isFullSha(snapshot)) {
+            return { commit, snapshot };
+        }
+
+        return undefined;
     } catch {
         return undefined;
     }
+}
+
+export function headSnapshot(): string | undefined {
+    return headCheckpoint()?.snapshot;
 }
 
 function normOrigin(url: string): string {
     return url.replace(/\/+$/, "").replace(/\.git$/, "");
 }
 
-function historySync(): { readonly origin?: unknown; readonly branch?: unknown } | undefined {
-    const data = status();
-    const syncInfo = data?.history?.sync;
+export function originInfoFromStatus(st: MiseStatus | undefined): { origin: string; branch: string } {
+    const syncInfo = st?.history?.sync;
 
-    return syncInfo && typeof syncInfo === "object" ? syncInfo : undefined;
+    return {
+        origin: typeof syncInfo?.origin === "string" ? syncInfo.origin : "",
+        branch: typeof syncInfo?.branch === "string" ? syncInfo.branch : "",
+    };
 }
 
-/** 已连接的 origin。新版 mise 放在 status -J 的 history.sync.origin;旧版只在文本里写。 */
-export function originUrl(): string {
-    const syncInfo = historySync();
+export function originUrl(cachedStatus?: MiseStatus): string {
+    const info = originInfoFromStatus(cachedStatus ?? status());
 
-    if (syncInfo) {
-        return typeof syncInfo.origin === "string" ? syncInfo.origin : "";
+    if (info.origin !== "") {
+        return info.origin;
+    }
+
+    if (cachedStatus?.history?.sync) {
+        return "";
     }
 
     const { out } = miseCapture(["status"], true);
@@ -175,39 +235,30 @@ export function originUrl(): string {
 
     const repo = /Repository\n\s*([^\n]+)/.exec(out)?.[1]?.trim();
 
-    if (repo && !repo.startsWith("none")) {
-        return repo;
-    }
-
-    return "";
+    return repo && !repo.startsWith("none") ? repo : "";
 }
 
-export function originBranch(): string {
-    const syncInfo = historySync();
-    const branch = syncInfo?.branch;
-
-    return typeof branch === "string" ? branch : "";
+export function originBranch(cachedStatus?: MiseStatus): string {
+    return originInfoFromStatus(cachedStatus ?? status()).branch;
 }
 
-/** 是否已连接 origin */
-export function originConnected(): boolean {
-    return originUrl() !== "";
+export function originConnected(cachedStatus?: MiseStatus): boolean {
+    return originUrl(cachedStatus) !== "";
 }
 
-/** 地址和分支都对上才算已经连好。换仓库或换分支时要重连。 */
-export function originMatches(url: string, branch: string): boolean {
-    const got = normOrigin(originUrl());
+export function originMatches(url: string, branch: string, cachedStatus?: MiseStatus): boolean {
+    const st = cachedStatus ?? status();
+    const got = normOrigin(originUrl(st));
 
     if (got === "" || got !== normOrigin(url)) {
         return false;
     }
 
-    const gotBranch = originBranch();
+    const gotBranch = originBranch(st);
 
     return branch === "" || gotBranch === "" || gotBranch === branch;
 }
 
-/** 接收机在 fetch 之前调用。已经连到同一地址和分支时什么都不做。 */
 export function connect(url: string, branch: string): { ok: boolean; out: string } {
     if (url === "") {
         return { ok: false, out: "metadata repository is not configured" };
@@ -220,13 +271,10 @@ export function connect(url: string, branch: string): { ok: boolean; out: string
     return originSet(url, branch);
 }
 
-/** 连接 origin(非交互)。用 manual,避免第一次发布失败时连连接记录都不留下。 */
 export function originSet(url: string, branch = "main"): { ok: boolean; out: string } {
     return miseCapture(["origin", "set", url, "--branch", branch, "--sync", "manual", "-y"], true);
 }
 
-/** 发布 + 抓取;fetchOnly=true 时只抓取。
- *  mise 会把快捷键一类的字符串当成密钥而拒绝整次发布;私有仓库仍要发出去。 */
 export function sync(fetchOnly: boolean): { ok: boolean; out: string } {
     const args = ["sync"];
 
@@ -245,22 +293,37 @@ export function sync(fetchOnly: boolean): { ok: boolean; out: string } {
     return miseCapture([...args, "--allow-plaintext-history"], true);
 }
 
+export async function syncAsync(fetchOnly: boolean): Promise<{ ok: boolean; out: string }> {
+    const args = ["sync"];
+
+    if (fetchOnly) {
+        args.push("--fetch-only");
+    }
+
+    const first = await miseCaptureAsync(args, true, 60_000);
+
+    if (first.ok || fetchOnly || !first.out.includes("allow-plaintext-history")) {
+        return first;
+    }
+
+    return miseCaptureAsync([...args, "--allow-plaintext-history"], true, 60_000);
+}
+
 export interface PullOptions {
     readonly dryRun?: boolean;
     readonly takeRemoteAll?: boolean;
+    readonly keepLocalAll?: boolean;
 }
 
-function historyRepo(): string {
-    return join(homedir(), ".local", "state", "mise", "history", "repo.git");
-}
-
-/** 签名提交里的 miseHead 是检查点的 tree。找到对应的 commit,供 rollback 钉住。 */
+/** 签名提交里的 miseHead 是检查点的 tree。找到对应的 commit(优先本地 HEAD 链,其次远端历史)。 */
 export function commitForSnapshot(snapshot: string): string | undefined {
-    if (!isFullSha(snapshot) || !isDir(historyRepo())) {
+    const repo = historyRepo();
+
+    if (!isFullSha(snapshot) || !isDir(repo)) {
         return undefined;
     }
 
-    const out = gitOut(["--git-dir", historyRepo(), "log", "--all", "--format=%H %T"]);
+    const out = gitOut(["--git-dir", repo, "log", "--all", "--format=%H %T"]);
 
     if (!out) {
         return undefined;
@@ -277,7 +340,36 @@ export function commitForSnapshot(snapshot: string): string | undefined {
     return undefined;
 }
 
-/** 把跟踪文件恢复成某个检查点。dryRun 只打印计划。 */
+/** 本地 HEAD 是否包含目标 commit */
+export function isAncestorInHistory(ancestor: string, descendant = "HEAD"): boolean {
+    const repo = historyRepo();
+
+    if (!isDir(repo) || !isFullSha(ancestor)) {
+        return false;
+    }
+
+    const gitBin = resolveTool("git");
+
+    if (!gitBin) {
+        return false;
+    }
+
+    return capture(gitBin, ["--git-dir", repo, "merge-base", "--is-ancestor", ancestor, descendant]).code === 0;
+}
+
+/** 远端 setup 跟踪分支当前指向的树哈希 */
+export function originSetupTree(): string | undefined {
+    const repo = historyRepo();
+
+    if (!isDir(repo)) {
+        return undefined;
+    }
+
+    const tree = gitOut(["--git-dir", repo, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/setup^{tree}"]);
+
+    return isFullSha(tree) ? tree : undefined;
+}
+
 export function rollbackTo(commit: string, dryRun = false): { ok: boolean; out: string } {
     const args = ["rollback", "--to", `commit:${commit}`, "--all", "-y"];
 
@@ -288,12 +380,13 @@ export function rollbackTo(commit: string, dryRun = false): { ok: boolean; out: 
     return miseCapture(args, true);
 }
 
-/** pull:把远程共享内容写进活文件 */
 export function pull(options: PullOptions = {}): { ok: boolean; out: string } {
     const args = ["pull", "-y"];
 
     if (options.takeRemoteAll) {
         args.push("--take-remote-all");
+    } else if (options.keepLocalAll) {
+        args.push("--keep-local-all");
     }
 
     if (options.dryRun) {
@@ -303,19 +396,148 @@ export function pull(options: PullOptions = {}): { ok: boolean; out: string } {
     return miseCapture(args, true);
 }
 
-/** conflicts:列出同步冲突 */
 export function conflicts(): { ok: boolean; out: string } {
     return miseCapture(["conflicts"], true);
 }
 
-/** diff:本地与已保存检查点的差异(push 前的预览) */
+/** 当前未保存编辑相对于最新检查点的 patch diff(供 push 审阅用) */
+export function historyDiffPatch(): string {
+    return miseCapture(["history", "diff", "--patch"], false).out;
+}
+
 export function diff(): { ok: boolean; out: string } {
     return miseCapture(["diff"], true);
 }
 
-/** 是否有待应用的远程变更(status 文本的 "N incoming" 或旧版提示语) */
-export function incomingPending(): boolean {
+/** 剥掉 ~/ 前缀并过滤掉 mise 内部元数据文件 */
+function normalizeRel(raw: unknown): string | undefined {
+    if (typeof raw !== "string") {
+        return undefined;
+    }
+
+    const rel = raw.replace(/^~\//, "").replace(/^home\//, "").trim();
+
+    if (rel === "" || rel === ".mise-history" || rel.startsWith(".mise-history/")) {
+        return undefined;
+    }
+
+    return rel;
+}
+
+/** 从只读 status -J 解析未保存编辑的文件列表(绝不触发 save) */
+export function unsavedFiles(st: MiseStatus | undefined): string[] {
+    const out: string[] = [];
+    const seen = new Set<string>();
+
+    for (const item of st?.history?.unsaved ?? []) {
+        const rel = normalizeRel(item);
+
+        if (rel && !seen.has(rel)) {
+            seen.add(rel);
+            out.push(rel);
+        }
+    }
+
+    return out;
+}
+
+/** 从只读 status -J 解析同步冲突路径列表 */
+export function conflictPaths(st: MiseStatus | undefined): string[] {
+    const out: string[] = [];
+    const seen = new Set<string>();
+
+    for (const item of st?.history?.sync?.conflicts ?? []) {
+        const raw = Array.isArray(item) ? item[0] : item;
+        const rel = normalizeRel(raw);
+
+        if (rel && !seen.has(rel)) {
+            seen.add(rel);
+            out.push(rel);
+        }
+    }
+
+    return out;
+}
+
+/** 从只读 status -J 解析待应用文件列表 */
+export function pendingIncomingPaths(st: MiseStatus | undefined): string[] {
+    const out: string[] = [];
+    const seen = new Set<string>();
+
+    for (const item of st?.history?.sync?.pending_applications ?? []) {
+        if (typeof item !== "string" || (!item.startsWith("~/") && !item.startsWith("home/"))) {
+            continue;
+        }
+
+        const rel = normalizeRel(item);
+
+        if (rel && !seen.has(rel)) {
+            seen.add(rel);
+            out.push(rel);
+        }
+    }
+
+    return out;
+}
+
+/** 本地历史 HEAD 相对于 refs/remotes/origin/setup 尚未推送的检查点数与改动文件 */
+export function unpublishedLocalState(): { count: number; files: string[] } {
+    const repo = historyRepo();
+
+    if (!isDir(repo)) {
+        return { count: 0, files: [] };
+    }
+
+    const head = gitOut(["--git-dir", repo, "rev-parse", "--verify", "--quiet", "HEAD"]);
+
+    if (!isFullSha(head)) {
+        return { count: 0, files: [] };
+    }
+
+    const remote = gitOut(["--git-dir", repo, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/setup"]);
+    const range = isFullSha(remote) ? `${remote}..HEAD` : "HEAD";
+    const countRaw = gitOut(["--git-dir", repo, "rev-list", "--count", range]) ?? "0";
+    const count = Number(countRaw) || 0;
+
+    if (count === 0) {
+        return { count: 0, files: [] };
+    }
+
+    const diffRaw = isFullSha(remote)
+        ? gitOut(["--git-dir", repo, "diff", "--name-only", remote, "HEAD", "--", "home"]) ?? ""
+        : gitOut(["--git-dir", repo, "ls-tree", "-r", "--name-only", "HEAD", "--", "home"]) ?? "";
+
+    const files: string[] = [];
+    const seen = new Set<string>();
+
+    for (const line of diffRaw.split("\n")) {
+        const rel = normalizeRel(line);
+
+        if (rel && !seen.has(rel)) {
+            seen.add(rel);
+            files.push(rel);
+
+            if (files.length >= 30) {
+                break;
+            }
+        }
+    }
+
+    return { count, files };
+}
+
+export function incomingPending(cachedStatus?: MiseStatus): boolean {
     if (!available()) {
+        return false;
+    }
+
+    const st = cachedStatus ?? status();
+
+    if ((st?.history?.sync?.pending_applications?.length ?? 0) > 0) {
+        return true;
+    }
+
+    if (cachedStatus?.history?.sync) {
         return false;
     }
 

@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.lukebest.omarsync",
   "name": "Omarsync",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "author": "lukeliu",
   "license": "MIT",
   "description": "Sync this Omarchy setup — config, wallpapers, packages, and plugins — to a private GitHub repo.",
@@ -20,7 +20,8 @@
     "defaults": {
       "refreshIntervalSec": 3600,
       "autoPushIntervalMin": 0,
-      "notify": true
+      "notify": true,
+      "language": ""
     },
     "schema": [
       {

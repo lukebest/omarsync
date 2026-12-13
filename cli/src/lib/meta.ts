@@ -1,26 +1,22 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 
-import { capture, exists, isDir, isFile, isLink, mktempDir, realpath, resolveTool, rmrf } from "./exec";
-import { gitOut } from "./git";
+import { exists, isDir, isLink, realpath } from "./exec";
+import { gitOutAsync } from "./git";
 import { readTextFile } from "./log";
 import { discardRemoteScope } from "./omarchy";
-import { exportHooks } from "./hooks";
-import { exportPackages } from "./packages";
-import { exportPlugins } from "./plugins";
+import { exportHooks, hooksSourceDir, listHooks } from "./hooks";
+import { collectPackagesAsync, exportPackages } from "./packages";
+import { collectPluginsSnapshotAsync, directoryContentHash, exportPlugins } from "./plugins";
 import { hostnameSafe, iso8601 } from "./util";
 
-// 元数据导出:当前主题/壁纸、包清单、插件清单、hooks、omarsync.json。
-// 文件本体同步已由 mise dot 接管,这里只处理"非文件"的机器状态。1:1 移植自 src/meta.lua。
+// 元数据导出与内存级脏检测(零 mktemp / rsync / diff / cmp 外部进程)。
 
 const HOME = homedir();
 
-/** 导出当前主题名与壁纸记录(rel:/abs: 形式) */
-export function exportCurrent(dest: string): void {
+export function readCurrentState(): { themeName: string; background: string } {
     const state = `${HOME}/.local/state/omarchy/current`;
-
-    mkdirSync(`${dest}/current`, { recursive: true });
-    writeFileSync(`${dest}/current/theme.name`, readTextFile(`${state}/theme.name`) ?? "");
+    const themeName = readTextFile(`${state}/theme.name`) ?? "";
 
     let record = "";
     const bg = `${state}/background`;
@@ -33,10 +29,17 @@ export function exportCurrent(dest: string): void {
         record = `abs:${target}`;
     }
 
-    writeFileSync(`${dest}/current/background`, `${record}\n`);
+    return { themeName, background: `${record}\n` };
 }
 
-/** omarsync.json:主机、Omarchy 版本、推送时间、mise 历史头(tree.snapshot) */
+export function exportCurrent(dest: string): void {
+    const { themeName, background } = readCurrentState();
+
+    mkdirSync(`${dest}/current`, { recursive: true });
+    writeFileSync(`${dest}/current/theme.name`, themeName);
+    writeFileSync(`${dest}/current/background`, background);
+}
+
 export function writeMeta(dest: string, miseHead: string | undefined): void {
     let version = "unknown";
     const vf = `${process.env["OMARCHY_PATH"] ?? "/usr/share/omarchy"}/version`;
@@ -57,7 +60,6 @@ export function writeMeta(dest: string, miseHead: string | undefined): void {
     writeFileSync(`${dest}/omarsync.json`, `${JSON.stringify(data)}\n`);
 }
 
-/** 采集元数据到镜像(不再含 home/ 目录;dotfiles 走 mise) */
 export function collectInto(dest: string, miseHead: string | undefined): void {
     discardRemoteScope(dest);
     exportCurrent(dest);
@@ -67,68 +69,107 @@ export function collectInto(dest: string, miseHead: string | undefined): void {
     writeMeta(dest, miseHead);
 }
 
-/** 比较两棵树(文件级,调 diff/cmp 这两个可信工具) */
-function treesDiffer(left: string, right: string): boolean {
-    if (isDir(left) || isDir(right)) {
-        const diff = resolveTool("diff");
+/** 检测 post-apply hooks 相对镜像是否变动 */
+function hooksDiffer(mirror: string): boolean {
+    const srcDir = hooksSourceDir();
+    const localNames = isDir(srcDir)
+        ? readdirSync(srcDir, { withFileTypes: true })
+              .filter((e) => e.isFile() && /^[A-Za-z0-9._-]+$/.test(e.name))
+              .map((e) => e.name)
+              .sort()
+        : [];
+    const mirrorNames = listHooks(mirror);
 
-        if (!diff) {
-            return true;
-        }
-
-        return capture(diff, ["-rq", left, right]).code !== 0;
-    }
-
-    if (!isFile(left) && !isFile(right)) {
-        return false;
-    }
-
-    const cmp = resolveTool("cmp");
-
-    if (!cmp) {
+    if (localNames.length !== mirrorNames.length) {
         return true;
     }
 
-    return capture(cmp, ["-s", left, right]).code !== 0;
-}
+    for (let i = 0; i < localNames.length; i++) {
+        const name = localNames[i]!;
 
-/** 元数据是否脏(本机状态与镜像不一致)。dotfiles 的脏判定在 status 里由 mise 负责 */
-export function mirrorDirty(mirror: string): boolean {
-    const tmp = mktempDir();
-
-    try {
-        exportCurrent(tmp);
-        exportPackages(tmp);
-        const pluginsKnown = exportPlugins(tmp, "check");
-
-        let dirty = treesDiffer(`${mirror}/current`, `${tmp}/current`);
-
-        if (!dirty && treesDiffer(`${mirror}/packages`, `${tmp}/packages`)) {
-            dirty = true;
+        if (name !== mirrorNames[i]) {
+            return true;
         }
 
-        if (!dirty && pluginsKnown) {
-            if (treesDiffer(`${mirror}/plugins.json`, `${tmp}/plugins.json`)) {
-                dirty = true;
-            }
+        if ((readTextFile(`${srcDir}/${name}`) ?? "") !== (readTextFile(`${mirror}/hooks/post-apply.d/${name}`) ?? "")) {
+            return true;
+        }
+    }
 
-            if (!dirty && (isDir(`${mirror}/plugins-local`) || isDir(`${tmp}/plugins-local`))) {
-                if (treesDiffer(`${mirror}/plugins-local`, `${tmp}/plugins-local`)) {
-                    dirty = true;
+    return false;
+}
+
+/** 内存级并发检查镜像是否脏(零临时目录与子进程 diff) */
+export async function mirrorDirtyDetailAsync(mirror: string): Promise<{ dirty: boolean; reasons: string[] }> {
+    const reasons: string[] = [];
+
+    const current = readCurrentState();
+    const [packages, pluginsSnap, gitStatus] = await Promise.all([
+        collectPackagesAsync(),
+        collectPluginsSnapshotAsync(),
+        gitOutAsync(["-C", mirror, "status", "--porcelain"]),
+    ]);
+
+    if (
+        (readTextFile(`${mirror}/current/theme.name`) ?? "") !== current.themeName ||
+        (readTextFile(`${mirror}/current/background`) ?? "") !== current.background
+    ) {
+        reasons.push("theme");
+    }
+
+    if (
+        (readTextFile(`${mirror}/packages/pacman.txt`) ?? "") !== packages.pacmanTxt ||
+        (readTextFile(`${mirror}/packages/aur.txt`) ?? "") !== packages.aurTxt ||
+        (readTextFile(`${mirror}/packages/flatpak.txt`) ?? "") !== packages.flatpakTxt
+    ) {
+        reasons.push("packages");
+    }
+
+    if (pluginsSnap.known) {
+        let pluginsChanged = (readTextFile(`${mirror}/plugins.json`) ?? "") !== pluginsSnap.pluginsJson;
+
+        if (!pluginsChanged) {
+            const mirrorLocalDir = `${mirror}/plugins-local`;
+            const mirrorLocalIds = isDir(mirrorLocalDir)
+                ? readdirSync(mirrorLocalDir, { withFileTypes: true })
+                      .filter((e) => e.isDirectory())
+                      .map((e) => e.name)
+                      .sort()
+                : [];
+            const localIds = [...pluginsSnap.localHashes.keys()].sort();
+
+            if (mirrorLocalIds.length !== localIds.length) {
+                pluginsChanged = true;
+            } else {
+                for (let i = 0; i < localIds.length; i++) {
+                    const id = localIds[i]!;
+
+                    if (id !== mirrorLocalIds[i] || directoryContentHash(`${mirrorLocalDir}/${id}`) !== pluginsSnap.localHashes.get(id)) {
+                        pluginsChanged = true;
+                        break;
+                    }
                 }
             }
         }
 
-        if (!dirty) {
-            const out = gitOut(["-C", mirror, "status", "--porcelain"]);
-
-            if (out && /\S/.test(out)) {
-                dirty = true;
-            }
+        if (pluginsChanged) {
+            reasons.push("plugins");
         }
-
-        return dirty;
-    } finally {
-        rmrf(tmp);
     }
+
+    if (hooksDiffer(mirror)) {
+        reasons.push("hooks");
+    }
+
+    if (gitStatus && /\S/.test(gitStatus)) {
+        reasons.push("mirror");
+    }
+
+    return { dirty: reasons.length > 0, reasons };
+}
+
+export async function mirrorDirty(mirror: string): Promise<boolean> {
+    const { dirty } = await mirrorDirtyDetailAsync(mirror);
+
+    return dirty;
 }

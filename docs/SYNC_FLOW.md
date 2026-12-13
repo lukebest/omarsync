@@ -1,12 +1,11 @@
-# 同步流程草图（审阅稿）
+# 同步流程（v2.1.0 事务与安全设计）
 
-核心思想：**用 track 模式做点对点配置同步；每台电脑推之前手动存；
-拉之后先审阅再应用；本机保留决定权。**
+核心思想：**用 track 模式做点对点配置同步；推之前先看真实 diff 再存并先验发 `dotfiles`；拉之后先审阅再按签名 `miseHead` 确定性恢复；本机永远保留决定权。**
 
 ```
                 ┌─────────────────────────────┐
                 │  私有 GitHub（一个仓库）       │
-                │  omarchy-config  main 分支     │  包清单/插件快照/hooks/主题
+                │  omarchy-config  main 分支     │  包清单/插件快照/hooks/主题/miseHead
                 │  同一仓库的 dotfiles 分支      │  文件本体(track 模式,原地跟踪)
                 └───────┬─────────────┬───────┘
                         │             │
@@ -17,24 +16,33 @@
               └────────────┘     └──────────────┘
 ```
 
-## 推（push）——推之前手动存
+## 推（push）——先审阅 diff，再先发 `dotfiles` 后签推 `main`
 
 ```
-本机文件改动
+本机文件/系统改动
    │
    ▼
-omarsync push
-   ├─ 1. reconcile：track 集合对齐【本机 scope】（远程永远改不了本机 track 什么）
-   ├─ 2. mise dot save  ──────★ 手动存：先把当前状态显式存成检查点
-   │        └─ 无变化 → 跳过；失败 → 中止,不推半成品
-   ├─ 3. 采集元数据 → 签名提交 → push 元数据仓库
-   │        （插件按 plugins-skip 过滤；机器相关文件不进快照）
-   └─ 4. mise dot sync 发布 dotfiles 历史
-          └─ 冲突 → 停下报错,由【本机】决定：
-               mise dot pull --keep-local 〈我的赢〉 / --take-remote 〈它的赢〉
+omarsync push [--yes]
+   ├─ 1. reconcile：track 集合对齐【本机 scope】（只调 1 次 pathsSnapshot）
+   ├─ 2. 采集真实 diff（在 mise dot save 之前！）：
+   │        a. mise dot history diff --patch（未保存修改）
+   │        b. git diff origin/setup..HEAD -- home（已保存未推送改动）
+   │        c. 预采集元数据 diff（包清单/插件/主题/hooks）
+   ├─ 3. 手动 push 打开编辑器审阅并按 y 确认（--yes 自动推送不弹编辑器）
+   ├─ 4. mise dot save → 获得 localCommit 与 tree.snapshot (miseHead)
+   ├─ 5. ★ 先发布 dotfiles 分支并硬校验：
+   │        ├─ 若远端尚无 dotfiles 分支 → 自动从本地历史 push 创建并连接
+   │        ├─ mise dot sync（处理 allow-plaintext-history）
+   │        ├─ 核验 mise dot status -J 无 conflicts 且无 last_error
+   │        └─ 核验 refs/remotes/origin/setup 确实包含 localCommit / miseHead
+   │           （分叉或失败 → 立刻中止，绝不往 main 写幽灵 miseHead！）
+   ├─ 6. 写入 omarsync.json(miseHead) → 提交元数据 → fetch origin/main
+   │     → 验签 requireTrustedRemoteTip → 必要时 rebase & discardRemoteScope
+   │     → signReviewedTip → git push origin main
+   └─ 7. assumeLockHeld=true 刷新 status.json（避免锁自检误报 running: true）
 ```
 
-## 拉（pull）与 应用（apply）——拉之后先审阅再应用
+## 拉（pull）与 应用（apply）——按签名 `miseHead` 确定性恢复
 
 ```
 omarsync pull            ← 只抓取,一个字节都不写进活配置
@@ -42,43 +50,29 @@ omarsync pull            ← 只抓取,一个字节都不写进活配置
    ├─ 远程提交不是可信签名 → 拒绝检出(和 push 同一道门)
    └─ 可信才 detach 钉住,并 mise dot sync --fetch-only
 
-omarsync apply --commit <40位sha>
+omarsync apply [--commit <40位sha>]
    ├─ 1. 签名校验（trusted-keys）
-   │       可信签名 → 可装插件/跑 hooks
-   │       不可信   → 拒绝；或 --force 只写配置,可执行步骤全关
+   │       ├─ 可信签名 → 全量恢复（含主题/包/插件/hooks/用户服务）
+   │       ├─ 首次未登记任何密钥 → TOFU 首次信任或仅配置
+   │       ├─ 另一台机器新密钥签名（交互终端）→ [t] 信任并完整应用 / [c] 仅配置 / [n] 取消
+   │       └─ 非交互未信任或未签名 → 拒绝（或 --force 仅写配置）
    ├─ 2. ★ 审阅（必须看到更改）
-   │       a. git log + diff：上次应用..本次（plugins/包清单逐行 diff）
-   │       b. mise dot pull --dry-run：哪些文件会被改成什么样
-   ├─ 3. ★ 本机决定：手动输 y 才继续；无终端一律拒绝,没有默认答案
-   ├─ 4. 备份现有文件 → mise dot pull --take-remote-all 写入
-   ├─ 5. 主题/壁纸、缺失的包、缺失的插件（跳过本机 plugins-skip）、hooks
-   └─ 6. 盖 applied 印章（下次审阅的 diff 基准）
+   │       a. 自上次应用以来的元数据 log + diff（写入 pending-apply.diff）
+   │       b. 基于 signedMiseHead 的真实文件差异预览（写入 pending-apply.diff 并打开编辑器）
+   ├─ 3. ★ 本机决定：手动输 y 才继续；非终端一律拒绝
+   ├─ 4. 备份现有文件 → 按 signedMiseHead 三路径安全恢复（绝不应用未校验尖端）：
+   │       ├─ 路径 A（快路径）：origin/setup^{tree} === signedMiseHead
+   │       │     → 先把本地 unsaved 存为保护检查点，再 mise dot pull --take-remote-all
+   │       ├─ 路径 B（本地历史）：targetCommit 在 HEAD 祖先链上
+   │       │     → mise dot rollback --to commit:<targetCommit> --all -y
+   │       └─ 路径 C（隔离精确提取）：远端已领先或被篡改导致树不匹配
+   │             → 直接从已校验 git tree 按本机 scope + 路径安全门（含 realpath 越界检查）
+   │                原子提取写入 $HOME，再 mise dot save 同步本地历史基线
+   ├─ 5. 主题/壁纸、桌面重载、缺失包（单次 pacman -Qq 极速差集）、插件、用户服务、hooks
+   └─ 6. 核心文件恢复成功即写 applied 印章 + assumeLockHeld=true 刷新 status.json
 ```
 
-## 冲突时——本机保留决定权
+## 只读 `status` 与冲突解决
 
-```
-两台机器改了同一个文件
-   ├─ 在 push 端发现：mise 暂停发布
-   │     → 本机选 --keep-local（我覆盖它）或 --take-remote（我接受它）
-   └─ 在 apply 端发现（本地有未保存编辑）：
-         → mise 暂停整个事务,不写半个文件
-         → 审阅时 dry-run 已标出,本机逐条定夺
-```
-
-## 本机决定权清单（远程永远无法越过）
-
-| 决定 | 由谁说了算 | 存在哪 |
-|---|---|---|
-| 同步哪些目录 | 本机 scope（仓库里的 scope 文件直接丢弃） | `~/.config/omarsync/scope` |
-| 哪些文件因机而异 | 本机 scope 排除（monitors/input/envs 默认排除） | 同上 |
-| 哪些插件不同步 | 本机 plugins-skip（不导出也不安装） | `~/.config/omarsync/plugins-skip` |
-| 是否应用这次合并 | 本机看完 diff 后输 y；无终端=拒绝 | 终端 |
-| 信任哪个签名者 | 本机 trusted-keys（TOFU 首用即钉） | `~/.config/omarsync/trusted-keys` |
-| 冲突谁赢 | 本机逐条 keep-local / take-remote | mise dot conflicts |
-
-## 已定
-
-1. `pull` 只抓取，`apply` 负责审阅和写入。
-2. `push` 会把元数据 diff 和 `mise dot diff` 交给编辑器，并要求在终端输入 y。`push --yes` 只给面板的自动推送。
-3. `omarsync conflicts` 列出 mise 冲突并用本机编辑器打开。
+- `omarsync status [--json] [--local]` **彻底只读**：不再执行 `mise.save()`，直接读取 `mise dot status -J`（`unsaved` / `conflicts` / `pending_applications`）与本地历史未推计数，并严格过滤 `.mise-history/`。
+- 两台机器改了同一文件导致分叉时，`omarsync conflicts` 列出冲突文件并提供交互选择（编辑器打开 / `--take-remote-all` / `--keep-local-all`）。
