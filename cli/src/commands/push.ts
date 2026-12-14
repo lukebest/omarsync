@@ -186,7 +186,7 @@ export async function executePush(skipConfirm = false): Promise<void> {
 
         miseHead = checkpoint?.snapshot;
 
-        const conn = ensureDotfilesConnected();
+        const conn = ensureDotfilesConnected({ createRemoteBranch: true });
 
         if (!conn.ok) {
             die(`无法连接 dotfiles 分支: ${conn.out}`);

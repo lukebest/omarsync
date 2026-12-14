@@ -16,10 +16,10 @@ import { paths } from "./lib/paths";
 import { ensureLocalScope } from "./lib/scope";
 import { cmdTrustKey } from "./lib/trust";
 
-// omarsync CLI v2.1.0 (全 ESM + Visulima 轻量组件 + 并发异步引擎)
+// omarsync CLI v2.1.1 (全 ESM + Visulima 轻量组件 + 并发异步引擎)
 // 核心思想:track 模式点对点配置同步;推之前先审阅确认;拉之后先审阅再应用;本机保留决定权。
 
-const cli = createCli("omarsync", "2.1.0", "Omarchy 多机配置点对点同步工具(推前存检查点,拉后先审阅再应用)");
+const cli = createCli("omarsync", "2.1.1", "Omarchy 多机配置点对点同步工具(推前存检查点,拉后先审阅再应用)");
 
 cli.addCommand({
     name: "status",
@@ -133,7 +133,7 @@ cli.addCommand({
 
 cli.addCommand({
     name: "apply",
-    description: "审阅自上次应用以来的全部更改,确认后才写入(终端可省略 --commit 自动选最新)。不可信时跳过插件、钩子、主题和用户服务",
+    description: "审阅自上次应用以来的全部更改,确认后才写入(终端可省略 --commit 自动选最新)。签名者未受信任或 --no-exec 时只恢复非可执行数据,且不重载桌面",
     options: [
         {
             name: "commit",
@@ -148,7 +148,7 @@ cli.addCommand({
         {
             name: "no-exec",
             type: Boolean,
-            description: "跳过插件与 hooks",
+            description: "只恢复非可执行数据,不重载桌面,不装插件、不跑钩子",
         },
         {
             name: "trust-signer",

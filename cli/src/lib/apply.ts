@@ -33,12 +33,13 @@ export function pruneBackups(): void {
     }
 }
 
-/** 按 scope 备份 $HOME 的现有文件(在覆盖之前) */
+/** 按 scope 备份 $HOME 的现有文件(在覆盖之前)。任一 rsync 失败则立刻中止,不改活文件。 */
 export function backupTree(): string {
     const now = new Date();
     const pad = (n: number): string => String(n).padStart(2, "0");
     const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
     const dest = `${paths.backupDir}/${stamp}`;
+    const failed: string[] = [];
 
     for (const entry of readScope(paths.scopeFile)) {
         const src = `${HOME}/${entry.rel}`;
@@ -47,8 +48,15 @@ export function backupTree(): string {
             const parent = `${dest}/home/${dirname(entry.rel)}`;
 
             mkdirSync(parent, { recursive: true });
-            rsync(["-a", src, `${parent}/`]);
+
+            if (!rsync(["-a", src, `${parent}/`])) {
+                failed.push(entry.rel);
+            }
         }
+    }
+
+    if (failed.length > 0) {
+        die(`备份失败,未修改任何现有文件: ${failed.join(", ")}`);
     }
 
     const state = `${HOME}/.local/state/omarchy/current`;
@@ -80,6 +88,14 @@ export function applyCurrent(mirror: string, withExec: boolean): boolean {
     const theme = (readTextFile(`${mirror}/current/theme.name`) ?? "").replaceAll(/\s+/g, "");
     const background = (readTextFile(`${mirror}/current/background`) ?? "").replaceAll(/\s+/g, "");
 
+    if (!withExec) {
+        if (theme !== "" || background !== "") {
+            log.info("已跳过主题切换;可执行内容恢复需要可信签名");
+        }
+
+        return true;
+    }
+
     const state = `${HOME}/.local/state/omarchy/current`;
     let target = "";
 
@@ -99,14 +115,6 @@ export function applyCurrent(mirror: string, withExec: boolean): boolean {
         if (target !== "" && exists(target)) {
             rmrf(`${state}/background`);
             symlinkSync(target, `${state}/background`);
-        }
-
-        return true;
-    }
-
-    if (!withExec) {
-        if (theme !== "" || background !== "") {
-            log.info("已跳过主题切换;可执行内容恢复需要可信签名");
         }
 
         return true;
@@ -318,7 +326,12 @@ export function applyMirror(mirror: string, withPackages: boolean, sha: string, 
         log.info("已跳过主题切换;文件没有对上签名的 miseHead");
     }
 
-    reloadDesktop();
+    if (withExec) {
+        reloadDesktop();
+    } else {
+        log.info("已跳过桌面重载;可执行内容恢复需要可信签名");
+        warnings.push("未恢复可执行桌面配置,也未重载桌面");
+    }
 
     if (withPackages) {
         if (!installMissingPackages(mirror)) {
@@ -505,7 +518,7 @@ export function previewApply(mirror: string, sha: string, withExec: boolean, met
     }
 
     if (!withExec) {
-        log.info("插件与 hooks 不会执行");
-        log.info("主题切换和 Omarchy hooks 会被跳过");
+        log.info("只恢复非可执行数据,不重载桌面");
+        log.info("插件、hooks、主题切换和可执行桌面配置会被跳过");
     }
 }

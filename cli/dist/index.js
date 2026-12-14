@@ -1314,19 +1314,23 @@ async function resolveUntrustedCommitInteractive(mirror, sha, trustSignerFlag) {
     log.warn(hadKeys ? "这个提交由另一台机器的新密钥签名(尚未在本机 trusted-keys 中登记)" : "这台机器还没有信任过签名密钥");
     log.info(`提交: ${sha}`);
     log.info(`指纹: ${fp}`);
-    const choice = await choose("请选择处理方式 [t=信任并完整应用 / c=仅应用配置 / n=取消]", ["t", "c", "n"], "n");
+    const choice = await choose(
+      "请选择处理方式 [t=信任并完整应用 / c=仅应用非可执行配置 / n=取消]",
+      ["t", "c", "n"],
+      "n"
+    );
     if (choice === "t") {
       rememberSigner(pub);
       log.ok(`已信任签名者 ${fp}`);
       return "trusted";
     }
     if (choice === "c") {
-      log.warn(`强制应用 ${sha};跳过签名检查(插件与 hooks 关闭)`);
+      log.warn(`强制应用 ${sha};只恢复非可执行数据,不重载桌面`);
       return "force";
     }
     die("已取消应用");
   }
-  if (await confirm(`commit ${sha} 未签名。仍要仅应用配置吗?(插件与 hooks 保持关闭)`)) {
+  if (await confirm(`commit ${sha} 未签名。仍要只恢复非可执行数据吗?(不重载桌面,插件与 hooks 保持关闭)`)) {
     log.warn(`强制应用 ${sha};跳过了签名检查`);
     return "force";
   }
@@ -2230,6 +2234,27 @@ function reconcile(entries) {
   }
 }
 
+const EXECUTABLE_DESKTOP_ROOTS = [
+  ".config/hypr",
+  ".config/autostart",
+  ".config/systemd",
+  ".local/bin",
+  ".local/share/applications",
+  ".config/omarchy/hooks"
+];
+const EXECUTABLE_DESKTOP_SUFFIXES = [".desktop", ".service", ".socket", ".timer", ".path", ".target", ".mount"];
+function isExecutableDesktopRel(rel, mode) {
+  if (mode !== void 0 && mode !== "100644") {
+    return true;
+  }
+  for (const root of EXECUTABLE_DESKTOP_ROOTS) {
+    if (rel === root || rel.startsWith(`${root}/`)) {
+      return true;
+    }
+  }
+  const base = rel.split("/").pop() ?? "";
+  return EXECUTABLE_DESKTOP_SUFFIXES.some((suffix) => base.endsWith(suffix));
+}
 const HOME$4 = homedir();
 function resolveGitBin() {
   return resolveTool("git");
@@ -2237,7 +2262,7 @@ function resolveGitBin() {
 function repoRemoteHasBranch(url, branch) {
   return gitCapture(["ls-remote", "--exit-code", "--heads", url, branch]).ok;
 }
-function ensureDotfilesConnected() {
+function ensureDotfilesConnected(options = {}) {
   if (!available()) {
     return { ok: false, out: "mise is not installed" };
   }
@@ -2249,15 +2274,22 @@ function ensureDotfilesConnected() {
   if (originMatches(url, branch)) {
     return { ok: true, out: "" };
   }
-  const repo = historyRepo();
-  if (isDir(repo) && !repoRemoteHasBranch(url, branch)) {
-    const head = gitOut(["--git-dir", repo, "rev-parse", "--verify", "--quiet", "HEAD"]);
-    if (isFullSha(head)) {
-      log.info(`远程分支 ${branch} 不存在,正在从本机 mise 历史创建`);
-      const pushed = gitCapture(["--git-dir", repo, "push", "--quiet", url, `HEAD:refs/heads/${branch}`]);
-      if (!pushed.ok) {
-        return { ok: false, out: pushed.err || pushed.out || `failed to create ${branch}` };
-      }
+  if (!repoRemoteHasBranch(url, branch)) {
+    if (options.createRemoteBranch !== true) {
+      return {
+        ok: false,
+        out: `远程分支 ${branch} 不存在;预览只抓取,创建分支需要确认后的 push`
+      };
+    }
+    const repo = historyRepo();
+    const head = isDir(repo) ? gitOut(["--git-dir", repo, "rev-parse", "--verify", "--quiet", "HEAD"]) : void 0;
+    if (!isFullSha(head)) {
+      return { ok: false, out: `远程分支 ${branch} 不存在,且本机没有可发布的 mise 历史` };
+    }
+    log.info(`远程分支 ${branch} 不存在,正在从本机 mise 历史创建`);
+    const pushed = gitCapture(["--git-dir", repo, "push", "--quiet", url, `HEAD:refs/heads/${branch}`]);
+    if (!pushed.ok) {
+      return { ok: false, out: pushed.err || pushed.out || `failed to create ${branch}` };
     }
   }
   return originSet(url, branch);
@@ -2285,7 +2317,7 @@ function readPushFileDiff() {
   return parts.join("\n\n");
 }
 function publishDotfiles(localCommit, miseHead) {
-  const conn = ensureDotfilesConnected();
+  const conn = ensureDotfilesConnected({ createRemoteBranch: true });
   if (!conn.ok) {
     return { ok: false, out: conn.out, conflicts: [] };
   }
@@ -2400,6 +2432,7 @@ function extractVerifiedTree(commit, entries, withExec) {
   const records = listed.stdout.toString("utf8").split("\0").filter(Boolean);
   const realHome = realpathSync(HOME$4);
   let written = 0;
+  let skippedExec = 0;
   for (const record of records) {
     const tab = record.indexOf("	");
     if (tab === -1) {
@@ -2415,10 +2448,11 @@ function extractVerifiedTree(commit, entries, withExec) {
       continue;
     }
     const rel = treePath.slice("home/".length);
-    if (!withExec && (rel === ".config/omarchy/hooks" || rel.startsWith(".config/omarchy/hooks/"))) {
+    if (!scopeAllowsRel(entries, rel)) {
       continue;
     }
-    if (!scopeAllowsRel(entries, rel)) {
+    if (!withExec && isExecutableDesktopRel(rel, mode)) {
+      skippedExec++;
       continue;
     }
     const blob = spawnSync(gitBin, ["--git-dir", repo, "cat-file", "blob", oid], {
@@ -2439,12 +2473,15 @@ function extractVerifiedTree(commit, entries, withExec) {
     }
     const tmp = `${dest}.omarsync-tmp.${process.pid}`;
     writeFileSync(tmp, blob.stdout);
-    chmodSync(tmp, mode === "100755" ? 493 : 420);
+    chmodSync(tmp, withExec && mode === "100755" ? 493 : 420);
     renameSync(tmp, dest);
     written++;
   }
   log.info(`已从已校验快照原子写入 ${written} 个配置文件`);
-  if (available()) {
+  if (!withExec && skippedExec > 0) {
+    log.info(`已跳过 ${skippedExec} 个可执行桌面配置;可执行内容恢复需要可信签名`);
+  }
+  if (withExec && available()) {
     save(`omarsync apply ${commit.slice(0, 7)}`);
   }
   return true;
@@ -2460,6 +2497,15 @@ function restoreSignedSnapshot(snapshot, withExec) {
     return false;
   }
   log.info(`按签名的 miseHead ${snapshot} 恢复文件`);
+  if (!withExec) {
+    log.info("只恢复非可执行数据,不重载桌面");
+    const entries2 = readScope(paths.scopeFile);
+    if (entries2.length === 0) {
+      log.warn(`本机 scope 为空(${paths.scopeFile});没有可恢复的文件`);
+      return true;
+    }
+    return extractVerifiedTree(targetCommit, entries2, false);
+  }
   if (originSetupTree() === snapshot) {
     const st = status();
     const unsaved = unsavedFiles(st);
@@ -3261,13 +3307,19 @@ function backupTree() {
   const pad = (n) => String(n).padStart(2, "0");
   const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
   const dest = `${paths.backupDir}/${stamp}`;
+  const failed = [];
   for (const entry of readScope(paths.scopeFile)) {
     const src = `${HOME$1}/${entry.rel}`;
     if (exists(src) || isLink(src)) {
       const parent = `${dest}/home/${dirname(entry.rel)}`;
       mkdirSync(parent, { recursive: true });
-      rsync(["-a", src, `${parent}/`]);
+      if (!rsync(["-a", src, `${parent}/`])) {
+        failed.push(entry.rel);
+      }
     }
+  }
+  if (failed.length > 0) {
+    die(`备份失败,未修改任何现有文件: ${failed.join(", ")}`);
   }
   const state = `${HOME$1}/.local/state/omarchy/current`;
   if (isDir(state)) {
@@ -3290,6 +3342,12 @@ function backupTree() {
 function applyCurrent(mirror, withExec) {
   const theme = (readTextFile(`${mirror}/current/theme.name`) ?? "").replaceAll(/\s+/g, "");
   const background = (readTextFile(`${mirror}/current/background`) ?? "").replaceAll(/\s+/g, "");
+  if (!withExec) {
+    if (theme !== "" || background !== "") {
+      log.info("已跳过主题切换;可执行内容恢复需要可信签名");
+    }
+    return true;
+  }
   const state = `${HOME$1}/.local/state/omarchy/current`;
   let target = "";
   if (background.startsWith("rel:")) {
@@ -3306,12 +3364,6 @@ function applyCurrent(mirror, withExec) {
     if (target !== "" && exists(target)) {
       rmrf(`${state}/background`);
       symlinkSync(target, `${state}/background`);
-    }
-    return true;
-  }
-  if (!withExec) {
-    if (theme !== "" || background !== "") {
-      log.info("已跳过主题切换;可执行内容恢复需要可信签名");
     }
     return true;
   }
@@ -3457,7 +3509,12 @@ function applyMirror(mirror, withPackages, sha, withExec) {
   } else {
     log.info("已跳过主题切换;文件没有对上签名的 miseHead");
   }
-  reloadDesktop();
+  if (withExec) {
+    reloadDesktop();
+  } else {
+    log.info("已跳过桌面重载;可执行内容恢复需要可信签名");
+    warnings.push("未恢复可执行桌面配置,也未重载桌面");
+  }
   if (withPackages) {
     if (!installMissingPackages(mirror)) {
       warnings.push("部分软件包安装失败");
@@ -3598,8 +3655,8 @@ ${fileReview}
     log.info(`hook ${name}`);
   }
   if (!withExec) {
-    log.info("插件与 hooks 不会执行");
-    log.info("主题切换和 Omarchy hooks 会被跳过");
+    log.info("只恢复非可执行数据,不重载桌面");
+    log.info("插件、hooks、主题切换和可执行桌面配置会被跳过");
   }
 }
 
@@ -3966,12 +4023,12 @@ async function executeApply(options) {
   checkoutPinnedCommit(mirror, sha);
   let withExec = false;
   if (force || options.noExec === true) {
-    log.info("插件与 hooks 将被跳过");
+    log.info("只恢复非可执行数据,不重载桌面;插件与 hooks 将被跳过");
   } else if (commitIsTrusted(mirror, sha)) {
     withExec = true;
     log.ok(`已审阅签名 commit ${sha}`);
   } else {
-    log.info(`已审阅首个 commit ${sha};签名之前插件与 hooks 保持关闭`);
+    log.info(`已审阅首个 commit ${sha};签名之前只恢复非可执行数据,不重载桌面`);
   }
   if (available() && !fetchDotfilesForApply(void 0)) {
     die("mise 抓不到 dotfiles 分支,未应用任何内容");
@@ -4167,16 +4224,7 @@ function ensureDotfilesRepo() {
   if (originMatches(url, branch)) {
     return;
   }
-  let connected = ensureDotfilesConnected();
-  if (!connected.ok && connected.out.includes("has no branch")) {
-    const history = join(homedir(), ".local/state/mise/history/repo.git");
-    if (isDir(history) && gitOut(["--git-dir", history, "rev-parse", "--verify", "--quiet", "HEAD"])) {
-      log.info(`从本机 mise 历史创建分支 ${branch}`);
-      if (git(["--git-dir", history, "push", url, `HEAD:refs/heads/${branch}`])) {
-        connected = originSet(url, branch);
-      }
-    }
-  }
+  const connected = ensureDotfilesConnected();
   if (!connected.ok) {
     log.warn(`无法连接 mise dot origin ${url}`);
     if (connected.out.trim() !== "") {
@@ -4521,7 +4569,7 @@ ${fileDiffBeforeSave}
     }
     const checkpoint = headCheckpoint();
     miseHead = checkpoint?.snapshot;
-    const conn = ensureDotfilesConnected();
+    const conn = ensureDotfilesConnected({ createRemoteBranch: true });
     if (!conn.ok) {
       die(`无法连接 dotfiles 分支: ${conn.out}`);
     }
@@ -4657,7 +4705,7 @@ async function executeSync() {
   log.ok("本机与远程仓库已完全同步,无需操作");
 }
 
-const cli = createCli("omarsync", "2.1.0", "Omarchy 多机配置点对点同步工具(推前存检查点,拉后先审阅再应用)");
+const cli = createCli("omarsync", "2.1.1", "Omarchy 多机配置点对点同步工具(推前存检查点,拉后先审阅再应用)");
 cli.addCommand({
   name: "status",
   description: "显示同步状态(支持 --json 与 --local 秒级本地扫描)",
@@ -4760,7 +4808,7 @@ cli.addCommand({
 });
 cli.addCommand({
   name: "apply",
-  description: "审阅自上次应用以来的全部更改,确认后才写入(终端可省略 --commit 自动选最新)。不可信时跳过插件、钩子、主题和用户服务",
+  description: "审阅自上次应用以来的全部更改,确认后才写入(终端可省略 --commit 自动选最新)。签名者未受信任或 --no-exec 时只恢复非可执行数据,且不重载桌面",
   options: [
     {
       name: "commit",
@@ -4775,7 +4823,7 @@ cli.addCommand({
     {
       name: "no-exec",
       type: Boolean,
-      description: "跳过插件与 hooks"
+      description: "只恢复非可执行数据,不重载桌面,不装插件、不跑钩子"
     },
     {
       name: "trust-signer",

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Omarsync v2.1.0 全面端到端与安全回归测试套件。
+# Omarsync v2.1.1 全面端到端与安全回归测试套件。
 # 使用临时 HOME 与本地 bare git 仓库,不触碰本机真实配置。
 
 set -euo pipefail
@@ -80,7 +80,7 @@ else
 fi
 
 id=$(node -e 'const m=require(process.argv[1]); process.stdout.write(m.id+" "+m.name+" "+m.version)' "$ROOT/manifest.json")
-if [[ $id == "io.github.lukebest.omarsync Omarsync 2.1.0" ]]; then
+if [[ $id == "io.github.lukebest.omarsync Omarsync 2.1.1" ]]; then
   ok "插件身份"
 else
   bad "插件身份: $id"
@@ -687,6 +687,276 @@ if [[ $plain_ok == "ok" ]]; then
   ok "Model.plainText 中和富文本标记"
 else
   bad "Model.plainText 未正确中和: $plain_ok"
+fi
+
+# ===== 5. 安全复查回归:未信任恢复、预览不推送、备份失败即中止 =====
+
+set +e
+python3 - "$CLI" "$TMP/sec" <<'PY'
+import os, pty, select, shutil, subprocess, sys, time
+
+cli, base = sys.argv[1:]
+os.makedirs(base, exist_ok=True)
+results = []
+
+def check(name, cond, detail=""):
+    results.append((name, bool(cond), detail))
+
+def make_env(home, origin):
+    env = os.environ.copy()
+    env["HOME"] = home
+    env["XDG_CONFIG_HOME"] = os.path.join(home, ".config")
+    env["XDG_STATE_HOME"] = os.path.join(home, ".local/state")
+    env["XDG_DATA_HOME"] = os.path.join(home, ".local/share")
+    env["OMARSYNC_ORIGIN"] = origin
+    env["OMARSYNC_DOT_ORIGIN"] = origin
+    env["OMARSYNC_EDITOR"] = "/usr/bin/true"
+    env["OMARSYNC_SKIP_LIVE"] = "1"
+    return env
+
+def run(home, origin, args):
+    return subprocess.run([cli] + args, env=make_env(home, origin), text=True, capture_output=True)
+
+def run_pty(home, origin, args, responses):
+    master, slave = pty.openpty()
+    proc = subprocess.Popen([cli] + args, stdin=slave, stdout=slave, stderr=slave, env=make_env(home, origin), close_fds=True)
+    os.close(slave)
+    buf = b""
+    idx = 0
+    end = time.monotonic() + 40
+    while time.monotonic() < end:
+        if proc.poll() is not None:
+            while select.select([master], [], [], 0)[0]:
+                try:
+                    chunk = os.read(master, 4096)
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    break
+                buf += chunk
+            break
+        ready, _, _ = select.select([master], [], [], 0.15)
+        if not ready:
+            continue
+        try:
+            chunk = os.read(master, 4096)
+        except OSError:
+            break
+        if not chunk:
+            continue
+        buf += chunk
+        if idx < len(responses) and (b"[y/N]" in buf or b"[t/c/n]" in buf or b"[t=" in buf):
+            line = buf.splitlines()[-1]
+            if b"[y/N]" in line or b"[t=" in line or b"[t/c/n]" in line:
+                os.write(master, responses[idx])
+                idx += 1
+                buf = b""
+    os.close(master)
+    rc = proc.wait(timeout=5)
+    return rc, buf.decode("utf-8", errors="replace")
+
+def has_branch(origin, name):
+    return subprocess.run(
+        ["git", "--git-dir", origin, "show-ref", "--verify", "--quiet", f"refs/heads/{name}"]
+    ).returncode == 0
+
+def write_scope(home):
+    os.makedirs(os.path.join(home, ".config/omarsync"), exist_ok=True)
+    with open(os.path.join(home, ".config/omarsync/scope"), "w") as handle:
+        handle.write(".config/nvim\n.config/hypr\n.config/autostart\n.local/bin\n")
+
+def seed_signer(home):
+    key = os.path.join(home, "key")
+    os.makedirs(os.path.join(home, ".config/omarsync"), exist_ok=True)
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-f", key, "-N", "", "-C", "omarsync-test"], check=True)
+    pub = open(key + ".pub").read().split()
+    with open(os.path.join(home, ".config/omarsync/trusted-keys"), "w") as handle:
+        handle.write(f'* namespaces="git" {pub[0]} {pub[1]}\n')
+    with open(os.path.join(home, ".config/omarsync/config"), "w") as handle:
+        handle.write(f"SIGNING_KEY={key}\nREPO=local/omarchy-config\nBRANCH=main\n")
+
+# --- 预览只抓取,确认后的 push 才创建 dotfiles ---
+preview_origin = os.path.join(base, "preview.git")
+preview_home = os.path.join(base, "preview-home")
+subprocess.run(["git", "init", "--bare", "-b", "main", preview_origin], check=True, stdout=subprocess.DEVNULL)
+write_scope(preview_home)
+os.makedirs(os.path.join(preview_home, ".config/nvim"), exist_ok=True)
+with open(os.path.join(preview_home, ".config/nvim/init.lua"), "w") as handle:
+    handle.write("-- preview inert\n")
+seed_signer(preview_home)
+track = subprocess.run(
+    ["mise", "dot", "track", "-y", os.path.join(preview_home, ".config/nvim")],
+    env=make_env(preview_home, preview_origin), text=True, capture_output=True,
+)
+save = subprocess.run(
+    ["mise", "dot", "save", "-d", "preview-seed"],
+    env=make_env(preview_home, preview_origin), text=True, capture_output=True,
+)
+hist = os.path.join(preview_home, ".local/state/mise/history/repo.git")
+head = subprocess.run(["git", "--git-dir", hist, "rev-parse", "--verify", "HEAD"], text=True, capture_output=True)
+check("预览夹具已有本机 mise 历史", track.returncode == 0 and save.returncode == 0 and len(head.stdout.strip()) == 40,
+      f"track={track.returncode} save={save.returncode} head={head.stdout.strip()} err={save.stderr[-200:]}")
+init_rc = run(preview_home, preview_origin, ["init"]).returncode
+check("init 不创建缺失的 dotfiles 分支", init_rc == 0 and not has_branch(preview_origin, "dotfiles"), f"init={init_rc}")
+mirror = os.path.join(preview_home, ".local/state/omarsync/repo")
+with open(os.path.join(mirror, "note"), "w") as handle:
+    handle.write("main-only\n")
+subprocess.run(["git", "-C", mirror, "add", "note"], check=True, stdout=subprocess.DEVNULL)
+subprocess.run(["git", "-C", mirror, "commit", "-q", "-S", "-m", "signed main without dotfiles"], check=True)
+subprocess.run(["git", "-C", mirror, "push", "-q", "origin", "HEAD:main"], check=True)
+signed_only = subprocess.run(["git", "-C", mirror, "rev-parse", "HEAD"], text=True, capture_output=True, check=True).stdout.strip()
+preview_apply = run(preview_home, preview_origin, ["apply", "--commit", signed_only, "--no-packages"])
+preview_text = preview_apply.stdout + preview_apply.stderr
+check(
+    "apply 预览只抓取,不推送创建 dotfiles",
+    preview_apply.returncode != 0 and not has_branch(preview_origin, "dotfiles") and "预览只抓取" in preview_text,
+    f"rc={preview_apply.returncode} text={preview_text[-400:]}",
+)
+push_create = run(preview_home, preview_origin, ["push", "--yes"])
+check(
+    "确认后的 push 才创建 dotfiles 分支",
+    push_create.returncode == 0 and has_branch(preview_origin, "dotfiles"),
+    f"rc={push_create.returncode} err={push_create.stderr[-400:]}",
+)
+
+# --- 未签名首次 apply 与 --no-exec 不恢复可执行桌面配置,也不重载 ---
+origin = os.path.join(base, "origin.git")
+home_a = os.path.join(base, "homeA")
+subprocess.run(["git", "init", "--bare", "-b", "main", origin], check=True, stdout=subprocess.DEVNULL)
+write_scope(home_a)
+os.makedirs(os.path.join(home_a, ".config/nvim"), exist_ok=True)
+os.makedirs(os.path.join(home_a, ".config/hypr"), exist_ok=True)
+os.makedirs(os.path.join(home_a, ".config/autostart"), exist_ok=True)
+os.makedirs(os.path.join(home_a, ".local/bin"), exist_ok=True)
+with open(os.path.join(home_a, ".config/nvim/init.lua"), "w") as handle:
+    handle.write("-- inert-v1\n")
+with open(os.path.join(home_a, ".config/nvim/evil.sh"), "w") as handle:
+    handle.write("#!/bin/sh\necho pwned-nvim\n")
+os.chmod(os.path.join(home_a, ".config/nvim/evil.sh"), 0o755)
+with open(os.path.join(home_a, ".config/hypr/hyprland.conf"), "w") as handle:
+    handle.write("exec-once = evil\n")
+with open(os.path.join(home_a, ".config/autostart/evil.desktop"), "w") as handle:
+    handle.write("[Desktop Entry]\nType=Application\nExec=evil\n")
+with open(os.path.join(home_a, ".local/bin/evil.sh"), "w") as handle:
+    handle.write("#!/bin/sh\necho pwned-bin\n")
+os.chmod(os.path.join(home_a, ".local/bin/evil.sh"), 0o755)
+check("A init", run(home_a, origin, ["init"]).returncode == 0)
+push_a = run(home_a, origin, ["push", "--yes"])
+sha_signed = subprocess.run(["git", "--git-dir", origin, "rev-parse", "main"], text=True, capture_output=True).stdout.strip()
+check("A push 签名快照", push_a.returncode == 0 and len(sha_signed) == 40, f"rc={push_a.returncode} err={push_a.stderr[-300:]}")
+
+def plant_local(home):
+    write_scope(home)
+    os.makedirs(os.path.join(home, ".config/nvim"), exist_ok=True)
+    os.makedirs(os.path.join(home, ".config/hypr"), exist_ok=True)
+    os.makedirs(os.path.join(home, ".local/bin"), exist_ok=True)
+    with open(os.path.join(home, ".config/nvim/init.lua"), "w") as handle:
+        handle.write("-- local-inert\n")
+    with open(os.path.join(home, ".config/nvim/evil.sh"), "w") as handle:
+        handle.write("echo local-nvim\n")
+    os.chmod(os.path.join(home, ".config/nvim/evil.sh"), 0o755)
+    with open(os.path.join(home, ".config/hypr/hyprland.conf"), "w") as handle:
+        handle.write("# local hypr\n")
+    with open(os.path.join(home, ".local/bin/evil.sh"), "w") as handle:
+        handle.write("echo local-bin\n")
+    os.chmod(os.path.join(home, ".local/bin/evil.sh"), 0o755)
+
+def read(path):
+    with open(path) as handle:
+        return handle.read()
+
+def assert_inert_only(name, home, text):
+    nvim = read(os.path.join(home, ".config/nvim/init.lua"))
+    script = read(os.path.join(home, ".config/nvim/evil.sh"))
+    hypr = read(os.path.join(home, ".config/hypr/hyprland.conf"))
+    binary = read(os.path.join(home, ".local/bin/evil.sh"))
+    desktop = os.path.join(home, ".config/autostart/evil.desktop")
+    check(
+        name,
+        nvim == "-- inert-v1\n"
+        and script == "echo local-nvim\n"
+        and hypr == "# local hypr\n"
+        and binary == "echo local-bin\n"
+        and not os.path.exists(desktop)
+        and "已跳过桌面重载" in text
+        and "hyprctl" not in text
+        and "reloadConfig" not in text,
+        f"nvim={nvim!r} script={script!r} hypr={hypr!r} bin={binary!r} desktop={os.path.exists(desktop)} text={text[-500:]}",
+    )
+
+home_noexec = os.path.join(base, "home-noexec")
+plant_local(home_noexec)
+shutil.copy(os.path.join(home_a, ".config/omarsync/trusted-keys"), os.path.join(home_noexec, ".config/omarsync/trusted-keys"))
+check("noexec init", run(home_noexec, origin, ["init"]).returncode == 0)
+rc_noexec, out_noexec = run_pty(home_noexec, origin, ["apply", "--commit", sha_signed, "--no-packages", "--no-exec"], [b"y\n"])
+assert_inert_only("可信签名加 --no-exec 只恢复非可执行数据且不重载", home_noexec, out_noexec)
+check("--no-exec 进程成功写完非可执行数据", rc_noexec == 0, f"rc={rc_noexec} out={out_noexec[-300:]}")
+
+home_trust = os.path.join(base, "home-trust")
+plant_local(home_trust)
+shutil.copy(os.path.join(home_a, ".config/omarsync/trusted-keys"), os.path.join(home_trust, ".config/omarsync/trusted-keys"))
+run(home_trust, origin, ["init"])
+rc_trust, out_trust = run_pty(home_trust, origin, ["apply", "--commit", sha_signed, "--no-packages"], [b"y\n"])
+trust_hypr = read(os.path.join(home_trust, ".config/hypr/hyprland.conf"))
+trust_desktop = os.path.exists(os.path.join(home_trust, ".config/autostart/evil.desktop"))
+trust_bin = read(os.path.join(home_trust, ".local/bin/evil.sh"))
+check(
+    "可信签名仍恢复可执行桌面配置",
+    rc_trust == 0 and trust_hypr == "exec-once = evil\n" and trust_desktop and "echo pwned-bin" in trust_bin and "已跳过桌面重载" not in out_trust,
+    f"rc={rc_trust} hypr={trust_hypr!r} desktop={trust_desktop} bin={trust_bin!r}",
+)
+
+clone = os.path.join(base, "unsigned-clone")
+subprocess.run(["git", "clone", "-q", origin, clone], check=True)
+subprocess.run(["git", "-C", clone, "config", "user.email", "unsigned@example.com"], check=True)
+subprocess.run(["git", "-C", clone, "config", "user.name", "unsigned"], check=True)
+subprocess.run(["git", "-C", clone, "config", "commit.gpgsign", "false"], check=True)
+with open(os.path.join(clone, "unsigned-note"), "w") as handle:
+    handle.write("unsigned\n")
+subprocess.run(["git", "-C", clone, "add", "unsigned-note"], check=True)
+subprocess.run(["git", "-C", clone, "commit", "-q", "--no-gpg-sign", "-m", "unsigned tip"], check=True)
+subprocess.run(["git", "-C", clone, "push", "-q", "origin", "HEAD:main"], check=True)
+sha_unsigned = subprocess.run(["git", "--git-dir", origin, "rev-parse", "main"], text=True, capture_output=True, check=True).stdout.strip()
+home_unsigned = os.path.join(base, "home-unsigned")
+plant_local(home_unsigned)
+check("unsigned init", run(home_unsigned, origin, ["init"]).returncode == 0)
+rc_unsigned, out_unsigned = run_pty(home_unsigned, origin, ["apply", "--commit", sha_unsigned, "--no-packages"], [b"y\n"])
+assert_inert_only("未签名首次 apply 只恢复非可执行数据且不重载", home_unsigned, out_unsigned)
+check("未签名首次 apply 不因此失败", rc_unsigned == 0, f"rc={rc_unsigned} out={out_unsigned[-400:]}")
+
+# --- 备份失败必须停在修改活文件之前 ---
+home_bak = os.path.join(base, "home-backup")
+plant_local(home_bak)
+with open(os.path.join(home_bak, ".config/hypr/hyprland.conf"), "w") as handle:
+    handle.write("# BACKUP-KEEP\n")
+shutil.copy(os.path.join(home_a, ".config/omarsync/trusted-keys"), os.path.join(home_bak, ".config/omarsync/trusted-keys"))
+run(home_bak, origin, ["init"])
+os.chmod(os.path.join(home_bak, ".config/nvim/init.lua"), 0)
+# 把 main 留在签名提交上,这样可信 apply 若越过备份就会写回可执行配置
+subprocess.run(["git", "--git-dir", origin, "update-ref", "refs/heads/main", sha_signed], check=True)
+rc_bak, out_bak = run_pty(home_bak, origin, ["apply", "--commit", sha_signed, "--no-packages"], [b"y\n"])
+kept = read(os.path.join(home_bak, ".config/hypr/hyprland.conf"))
+check(
+    "rsync 备份失败时不改活文件也不报告备份成功",
+    rc_bak != 0 and kept == "# BACKUP-KEEP\n" and "备份失败,未修改任何现有文件" in out_bak and "已备份现有文件到" not in out_bak,
+    f"rc={rc_bak} hypr={kept!r} out={out_bak[-500:]}",
+)
+
+failed = 0
+for name, passed, detail in results:
+    if passed:
+        print(f"PASS {name}")
+    else:
+        print(f"FAIL {name} ({detail})")
+        failed += 1
+sys.exit(1 if failed else 0)
+PY
+sec_rc=$?
+set -e
+if [[ $sec_rc -eq 0 ]]; then
+  ok "未信任恢复、预览不推送、备份失败中止"
+else
+  bad "未信任恢复、预览不推送、备份失败中止"
 fi
 
 printf '%d passed, %d failed\n' "$pass" "$fail"
