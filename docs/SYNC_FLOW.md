@@ -53,14 +53,16 @@ omarsync pull            ← 只抓取,一个字节都不写进活配置
 omarsync apply [--commit <40位sha>]
    ├─ 1. 签名校验（trusted-keys）
    │       ├─ 可信签名 → 全量恢复（含主题/包/插件/hooks/用户服务）
-   │       ├─ 首次未登记任何密钥 → TOFU 首次信任或仅配置
-   │       ├─ 另一台机器新密钥签名（交互终端）→ [t] 信任并完整应用 / [c] 仅配置 / [n] 取消
-   │       └─ 非交互未信任或未签名 → 拒绝（或 --force 仅写配置）
+   │       ├─ 首次未登记任何密钥 → 已签名则 TOFU 信任并完整应用;未签名只恢复非可执行数据
+   │       ├─ 另一台机器新密钥签名（交互终端）→ [t] 信任并完整应用 / [c] 仅非可执行数据 / [n] 取消
+   │       └─ 非交互未信任或未签名 → 拒绝（或 --force / --no-exec 只写非可执行数据,且不重载桌面）
    ├─ 2. ★ 审阅（必须看到更改）
    │       a. 自上次应用以来的元数据 log + diff（写入 pending-apply.diff）
    │       b. 基于 signedMiseHead 的真实文件差异预览（写入 pending-apply.diff 并打开编辑器）
    ├─ 3. ★ 本机决定：手动输 y 才继续；非终端一律拒绝
-   ├─ 4. 备份现有文件 → 按 signedMiseHead 三路径安全恢复（绝不应用未校验尖端）：
+   ├─ 4. 备份现有文件（任一 rsync 失败则立刻中止,不改活文件）→ 按 signedMiseHead 恢复（绝不应用未校验尖端）：
+   │       签名者未受信任或 --no-exec 时不走 mise pull/rollback,只按 scope 写入非可执行数据,且不重载桌面。
+   │       预览阶段只 fetch;远端没有 dotfiles 分支时不推送,创建分支只发生在确认后的 push。
    │       ├─ 路径 A（快路径）：origin/setup^{tree} === signedMiseHead
    │       │     → 先把本地 unsaved 存为保护检查点，再 mise dot pull --take-remote-all
    │       ├─ 路径 B（本地历史）：targetCommit 在 HEAD 祖先链上
@@ -68,7 +70,7 @@ omarsync apply [--commit <40位sha>]
    │       └─ 路径 C（隔离精确提取）：远端已领先或被篡改导致树不匹配
    │             → 直接从已校验 git tree 按本机 scope + 路径安全门（含 realpath 越界检查）
    │                原子提取写入 $HOME，再 mise dot save 同步本地历史基线
-   ├─ 5. 主题/壁纸、桌面重载、缺失包（单次 pacman -Qq 极速差集）、插件、用户服务、hooks
+   ├─ 5. 可信签名才做主题/壁纸、桌面重载、插件、用户服务与 hooks;缺失包仍按 --no-packages 开关处理
    └─ 6. 核心文件恢复成功即写 applied 印章 + assumeLockHeld=true 刷新 status.json
 ```
 

@@ -13,8 +13,37 @@ import { readScope, scopeAllowsRel, type ScopeEntry } from "./scope";
 import { isFullSha } from "./trust";
 
 // 跨机 dotfiles 同步引擎:
-//   - push 侧:确保远端 dotfiles 分支存在 → mise.sync → 硬校验冲突与远端包含 miseHead
-//   - apply 侧:绝不应用未校验的可变尖端;按 signedMiseHead 走快路径/本地历史/隔离精确提取
+//   - push 侧:用户确认之后才创建缺失的远端 dotfiles 分支 → mise.sync → 硬校验冲突与远端包含 miseHead
+//   - apply 侧:预览只抓取,绝不推送;按 signedMiseHead 恢复。签名者未受信任时只写非可执行数据
+
+/** 桌面会话会直接执行的配置根。签名者未受信任或 --no-exec 时整棵子树都不写入。 */
+const EXECUTABLE_DESKTOP_ROOTS = [
+    ".config/hypr",
+    ".config/autostart",
+    ".config/systemd",
+    ".local/bin",
+    ".local/share/applications",
+    ".config/omarchy/hooks",
+] as const;
+
+const EXECUTABLE_DESKTOP_SUFFIXES = [".desktop", ".service", ".socket", ".timer", ".path", ".target", ".mount"] as const;
+
+/** 可执行桌面配置:执行位、桌面入口、用户服务,以及重载后会跑起来的合成器/自启动配置 */
+export function isExecutableDesktopRel(rel: string, mode?: string): boolean {
+    if (mode !== undefined && mode !== "100644") {
+        return true;
+    }
+
+    for (const root of EXECUTABLE_DESKTOP_ROOTS) {
+        if (rel === root || rel.startsWith(`${root}/`)) {
+            return true;
+        }
+    }
+
+    const base = rel.split("/").pop() ?? "";
+
+    return EXECUTABLE_DESKTOP_SUFFIXES.some((suffix) => base.endsWith(suffix));
+}
 
 const HOME = homedir();
 
@@ -26,8 +55,17 @@ function repoRemoteHasBranch(url: string, branch: string): boolean {
     return gitCapture(["ls-remote", "--exit-code", "--heads", url, branch]).ok;
 }
 
-/** 确保 mise dot origin 已连上;若远端分支尚未创建且本机已有 history HEAD,先建分支再连接 */
-export function ensureDotfilesConnected(): { ok: boolean; out: string } {
+export interface DotfilesConnectOptions {
+    /** 仅在用户已经确认 push 之后才允许向远端创建缺失的 dotfiles 分支 */
+    readonly createRemoteBranch?: boolean;
+}
+
+/**
+ * 连接 mise dot origin。
+ * 远端还没有 dotfiles 分支时,预览/抓取直接返回,不会推送本机历史。
+ * 只有 createRemoteBranch(确认后的 push)才会用本机 HEAD 创建该分支。
+ */
+export function ensureDotfilesConnected(options: DotfilesConnectOptions = {}): { ok: boolean; out: string } {
     if (!mise.available()) {
         return { ok: false, out: "mise is not installed" };
     }
@@ -43,19 +81,27 @@ export function ensureDotfilesConnected(): { ok: boolean; out: string } {
         return { ok: true, out: "" };
     }
 
-    const repo = mise.historyRepo();
+    if (!repoRemoteHasBranch(url, branch)) {
+        if (options.createRemoteBranch !== true) {
+            return {
+                ok: false,
+                out: `远程分支 ${branch} 不存在;预览只抓取,创建分支需要确认后的 push`,
+            };
+        }
 
-    if (isDir(repo) && !repoRemoteHasBranch(url, branch)) {
-        const head = gitOut(["--git-dir", repo, "rev-parse", "--verify", "--quiet", "HEAD"]);
+        const repo = mise.historyRepo();
+        const head = isDir(repo) ? gitOut(["--git-dir", repo, "rev-parse", "--verify", "--quiet", "HEAD"]) : undefined;
 
-        if (isFullSha(head)) {
-            log.info(`远程分支 ${branch} 不存在,正在从本机 mise 历史创建`);
+        if (!isFullSha(head)) {
+            return { ok: false, out: `远程分支 ${branch} 不存在,且本机没有可发布的 mise 历史` };
+        }
 
-            const pushed = gitCapture(["--git-dir", repo, "push", "--quiet", url, `HEAD:refs/heads/${branch}`]);
+        log.info(`远程分支 ${branch} 不存在,正在从本机 mise 历史创建`);
 
-            if (!pushed.ok) {
-                return { ok: false, out: pushed.err || pushed.out || `failed to create ${branch}` };
-            }
+        const pushed = gitCapture(["--git-dir", repo, "push", "--quiet", url, `HEAD:refs/heads/${branch}`]);
+
+        if (!pushed.ok) {
+            return { ok: false, out: pushed.err || pushed.out || `failed to create ${branch}` };
         }
     }
 
@@ -101,7 +147,7 @@ export interface PublishDotfilesResult {
 
 /** 发布 dotfiles 历史并在推 main 前硬核验:无冲突 + 远端 setup 引用确实已包含 miseHead */
 export function publishDotfiles(localCommit: string | undefined, miseHead: string | undefined): PublishDotfilesResult {
-    const conn = ensureDotfilesConnected();
+    const conn = ensureDotfilesConnected({ createRemoteBranch: true });
 
     if (!conn.ok) {
         return { ok: false, out: conn.out, conflicts: [] };
@@ -260,6 +306,7 @@ function extractVerifiedTree(commit: string, entries: readonly ScopeEntry[], wit
     const records = listed.stdout.toString("utf8").split("\0").filter(Boolean);
     const realHome = realpathSync(HOME);
     let written = 0;
+    let skippedExec = 0;
 
     for (const record of records) {
         const tab = record.indexOf("\t");
@@ -283,11 +330,12 @@ function extractVerifiedTree(commit: string, entries: readonly ScopeEntry[], wit
 
         const rel = treePath.slice("home/".length);
 
-        if (!withExec && (rel === ".config/omarchy/hooks" || rel.startsWith(".config/omarchy/hooks/"))) {
+        if (!scopeAllowsRel(entries, rel)) {
             continue;
         }
 
-        if (!scopeAllowsRel(entries, rel)) {
+        if (!withExec && isExecutableDesktopRel(rel, mode)) {
+            skippedExec++;
             continue;
         }
 
@@ -317,14 +365,18 @@ function extractVerifiedTree(commit: string, entries: readonly ScopeEntry[], wit
         const tmp = `${dest}.omarsync-tmp.${process.pid}`;
 
         writeFileSync(tmp, blob.stdout);
-        chmodSync(tmp, mode === "100755" ? 0o755 : 0o644);
+        chmodSync(tmp, withExec && mode === "100755" ? 0o755 : 0o644);
         renameSync(tmp, dest);
         written++;
     }
 
     log.info(`已从已校验快照原子写入 ${written} 个配置文件`);
 
-    if (mise.available()) {
+    if (!withExec && skippedExec > 0) {
+        log.info(`已跳过 ${skippedExec} 个可执行桌面配置;可执行内容恢复需要可信签名`);
+    }
+
+    if (withExec && mise.available()) {
         mise.save(`omarsync apply ${commit.slice(0, 7)}`);
     }
 
@@ -354,6 +406,21 @@ export function restoreSignedSnapshot(snapshot: string | undefined, withExec: bo
     }
 
     log.info(`按签名的 miseHead ${snapshot} 恢复文件`);
+
+    // 签名者未受信任或 --no-exec:禁止 mise pull/rollback,它们会整树写回可执行配置。
+    if (!withExec) {
+        log.info("只恢复非可执行数据,不重载桌面");
+
+        const entries = readScope(paths.scopeFile);
+
+        if (entries.length === 0) {
+            log.warn(`本机 scope 为空(${paths.scopeFile});没有可恢复的文件`);
+
+            return true;
+        }
+
+        return extractVerifiedTree(targetCommit, entries, false);
+    }
 
     // 路径 1: 远端跟踪分支的树严格等于签名记录的 miseHead,直接走 mise 原生增量同步
     if (mise.originSetupTree() === snapshot) {

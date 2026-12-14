@@ -1,6 +1,4 @@
 import { mkdirSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
 
 import { ensureDotfilesConnected } from "../lib/dotfiles-sync";
 import { isDir } from "../lib/exec";
@@ -16,7 +14,7 @@ import { configSet } from "../lib/util";
 import { executeStatus } from "./status";
 
 // init:创建/连接元数据仓库与 dotfiles 仓库,钉住已有提交。
-// 注意:连接 dotfiles 分支时只做 fetch,绝不未审阅/未备份就 pull 覆盖本机活配置!
+// 连接 dotfiles 时只抓取。远端还没有分支时不推送;创建分支只发生在确认后的 push。
 
 function validRepoName(name: string): boolean {
     return /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(name);
@@ -43,19 +41,7 @@ export function ensureDotfilesRepo(): void {
         return;
     }
 
-    let connected = ensureDotfilesConnected();
-
-    if (!connected.ok && connected.out.includes("has no branch")) {
-        const history = join(homedir(), ".local/state/mise/history/repo.git");
-
-        if (isDir(history) && gitOut(["--git-dir", history, "rev-parse", "--verify", "--quiet", "HEAD"])) {
-            log.info(`从本机 mise 历史创建分支 ${branch}`);
-
-            if (git(["--git-dir", history, "push", url, `HEAD:refs/heads/${branch}`])) {
-                connected = mise.originSet(url, branch);
-            }
-        }
-    }
+    const connected = ensureDotfilesConnected();
 
     if (!connected.ok) {
         log.warn(`无法连接 mise dot origin ${url}`);

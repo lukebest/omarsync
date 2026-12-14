@@ -88,12 +88,12 @@ export async function executeApply(options: ApplyOptions): Promise<void> {
     let withExec = false;
 
     if (force || options.noExec === true) {
-        log.info("插件与 hooks 将被跳过");
+        log.info("只恢复非可执行数据,不重载桌面;插件与 hooks 将被跳过");
     } else if (commitIsTrusted(mirror, sha)) {
         withExec = true;
         log.ok(`已审阅签名 commit ${sha}`);
     } else {
-        log.info(`已审阅首个 commit ${sha};签名之前插件与 hooks 保持关闭`);
+        log.info(`已审阅首个 commit ${sha};签名之前只恢复非可执行数据,不重载桌面`);
     }
 
     if (mise.available() && !fetchDotfilesForApply(undefined)) {

@@ -1,4 +1,4 @@
-# Omarsync (v2.1.0)
+# Omarsync (v2.1.1)
 
 把一台 [Omarchy](https://omarchy.org) 机器的整体环境同步到私有 GitHub 仓库,并在另一台机器上安全可靠地恢复。状态栏图标可以 push 和 apply;同样的功能在终端里都有对应命令——**面板按钮的名字就是 CLI 子命令**(`setup` / `push` / `apply` / `conflicts` / `doctor` / `sync`)。
 
@@ -17,13 +17,17 @@ Omarsync 会记录:
 - 第三方 shell 插件。有 https 远端的插件按 commit 记录、恢复时按该 commit 克隆;没有远端的插件整体复制进快照。Omarsync 自己不复制。插件永远不经 mise 跟踪——可执行代码只走签名元数据通道
 - `~/.config/omarsync-hooks/post-apply.d` 里的 post-apply 钩子
 
+## v2.1.1
+
+插件市场安全复查的三处修复:签名者未受信任或 `--no-exec` 时只恢复非可执行数据且不重载桌面;apply 预览只抓取 `dotfiles`,创建分支留到确认后的 push;任一 scope 文件的 rsync 备份失败则在改动活文件之前中止。
+
 ## v2.1.0 核心改进
 
 - **跨机 `push` → `apply` 事务可靠性修复**:
   - `push` 先把当前改动保存并推送到 `dotfiles` 分支(空仓库首次推送自动创建 `dotfiles` 分支),核验远端无冲突且确已收到 `miseHead` 后,再签名提交并推送 `main`——彻底杜绝远端缺少 `miseHead` 的幽灵提交。
   - `apply` 按签名提交的 `miseHead` 走三路径安全恢复:远端树匹配时自动保存本地保护检查点后执行 `mise dot pull --take-remote-all`;已在本地历史链上时走 `mise dot rollback`;远端被后续提交领先或篡改时从已校验树按本机 `scope` 隔离原子提取,绝不应用未校验的可变 `dotfiles` 尖端。
   - `status` 完全只读,不再触发 `mise dot save` 污染检查点或使红箭头状态丢失;修复同进程持锁刷新导致 `status.json` 写出 `running: true` 的问题。
-  - 交互终端遇到另一台机器新密钥签名时,支持 `[t] 信任并完整应用 / [c] 仅应用配置 / [n] 取消`,不再把第二台机器卡死。
+  - 交互终端遇到另一台机器新密钥签名时,支持 `[t] 信任并完整应用 / [c] 仅非可执行数据 / [n] 取消`,不再把第二台机器卡死。
 - **性能提升 2× ~ 6×**:
   - CLI 精简为单个 ESM 产物(`cli/dist/index.js`,~160 KiB),冷启动耗时减半;
   - `status` 4 路并发(`gh auth status` 本地解析、`mise status -J`、单次 `git fetch` + `--left-right --count`、内存级脏检查 + `/var/lib/pacman` mtime 缓存),本地刷新 `status --local --json` ~220ms;
@@ -53,9 +57,9 @@ omarchy pkg add nodejs mise github-cli
 
 命令结束后状态栏立即自动刷新,不需要手动再次扫描。打开面板时会秒级扫描本地改动(不阻塞网络)。
 
-在另一台机器上:装插件 → 点 **setup**(`init` 仅连接与抓取历史,绝不越权覆盖本机配置)→ 点 **apply**。apply 会先展示自上次应用以来的元数据 diff 与待恢复文件计划、询问后才写入。带可信签名的提交可恢复主题、安装缺失软件包与插件、恢复 `~/.config/omarchy/hooks`、启动用户服务并执行 post-apply 钩子;多机新密钥首次交互确认 `[t]` 即可加入信任。
+在另一台机器上:装插件 → 点 **setup**(`init` 仅连接与抓取历史,远端没有 `dotfiles` 分支时也不会推送创建)→ 点 **apply**。apply 会先展示自上次应用以来的元数据 diff 与待恢复文件计划、询问后才写入。带可信签名的提交可恢复主题、安装缺失软件包与插件、恢复可执行桌面配置并重载、恢复 `~/.config/omarchy/hooks`、启动用户服务并执行 post-apply 钩子;多机新密钥首次交互确认 `[t]` 即可加入信任。未签名的首次 apply、`--no-exec` 和 `[c]` 只恢复非可执行数据,不重载桌面。
 
-apply 覆盖任何文件之前,会把现有文件复制到 `~/.local/state/omarsync/backup/<时间戳>/`,保留最近 5 份。此外 `mise dot pull` 也会留保护检查点,支持撤销。
+apply 覆盖任何文件之前,会把现有文件复制到 `~/.local/state/omarsync/backup/<时间戳>/`,保留最近 5 份。任一 scope 路径的 rsync 备份失败都会停在写入之前。此外 `mise dot pull` 也会留保护检查点,支持撤销。
 
 新机器的详细步骤与排查方法见 [docs/NEW_MACHINE.md](docs/NEW_MACHINE.md)。
 
