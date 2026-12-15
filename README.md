@@ -1,4 +1,4 @@
-# Omarsync (v2.1.1)
+# Omarsync (v2.1.2)
 
 把一台 [Omarchy](https://omarchy.org) 机器的整体环境同步到私有 GitHub 仓库,并在另一台机器上安全可靠地恢复。状态栏图标可以 push 和 apply;同样的功能在终端里都有对应命令——**面板按钮的名字就是 CLI 子命令**(`setup` / `push` / `apply` / `conflicts` / `doctor` / `sync`)。
 
@@ -16,6 +16,10 @@ Omarsync 会记录:
 - 显式安装的官方/AUR 软件包,以及钉住安装时 commit 的用户 Flatpak 应用。没有下载地址的 remote 会被记录并跳过
 - 第三方 shell 插件。有 https 远端的插件按 commit 记录、恢复时按该 commit 克隆;没有远端的插件整体复制进快照。Omarsync 自己不复制。插件永远不经 mise 跟踪——可执行代码只走签名元数据通道
 - `~/.config/omarsync-hooks/post-apply.d` 里的 post-apply 钩子
+
+## v2.1.2
+
+未受信任的 apply(以及 `--no-exec` / `--force` / `[c]`)只写已知惰性数据。Neovim、Vim、Emacs、Kakoune 和 shell 启动文件(`.bashrc`、`.zshrc`、fish、nushell 等)不会被写入,白名单目录里的 `.lua` / `.vim` / `.sh` 等脚本扩展名同样跳过。可信签名仍恢复完整文件树。
 
 ## v2.1.1
 
@@ -57,7 +61,7 @@ omarchy pkg add nodejs mise github-cli
 
 命令结束后状态栏立即自动刷新,不需要手动再次扫描。打开面板时会秒级扫描本地改动(不阻塞网络)。
 
-在另一台机器上:装插件 → 点 **setup**(`init` 仅连接与抓取历史,远端没有 `dotfiles` 分支时也不会推送创建)→ 点 **apply**。apply 会先展示自上次应用以来的元数据 diff 与待恢复文件计划、询问后才写入。带可信签名的提交可恢复主题、安装缺失软件包与插件、恢复可执行桌面配置并重载、恢复 `~/.config/omarchy/hooks`、启动用户服务并执行 post-apply 钩子;多机新密钥首次交互确认 `[t]` 即可加入信任。未签名的首次 apply、`--no-exec` 和 `[c]` 只恢复非可执行数据,不重载桌面。
+在另一台机器上:装插件 → 点 **setup**(`init` 仅连接与抓取历史,远端没有 `dotfiles` 分支时也不会推送创建)→ 点 **apply**。apply 会先展示自上次应用以来的元数据 diff 与待恢复文件计划、询问后才写入。带可信签名的提交可恢复主题、安装缺失软件包与插件、恢复可执行桌面配置并重载、恢复 `~/.config/omarchy/hooks`、启动用户服务并执行 post-apply 钩子;多机新密钥首次交互确认 `[t]` 即可加入信任。未签名的首次 apply、`--no-exec` 和 `[c]` 只恢复已知惰性数据(不写 Neovim 等编辑器启动代码、shell rc,也不重载桌面)。
 
 apply 覆盖任何文件之前,会把现有文件复制到 `~/.local/state/omarsync/backup/<时间戳>/`,保留最近 5 份。任一 scope 路径的 rsync 备份失败都会停在写入之前。此外 `mise dot pull` 也会留保护检查点,支持撤销。
 
