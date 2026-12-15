@@ -332,7 +332,7 @@ export async function resolveUntrustedCommitInteractive(
         log.info(`指纹: ${fp}`);
 
         const choice = await choose(
-            "请选择处理方式 [t=信任并完整应用 / c=仅应用非可执行配置 / n=取消]",
+            "请选择处理方式 [t=信任并完整应用 / c=仅应用惰性数据 / n=取消]",
             ["t", "c", "n"],
             "n",
         );
@@ -345,7 +345,7 @@ export async function resolveUntrustedCommitInteractive(
         }
 
         if (choice === "c") {
-            log.warn(`强制应用 ${sha};只恢复非可执行数据,不重载桌面`);
+            log.warn(`强制应用 ${sha};只恢复惰性数据,不写启动代码,不重载桌面`);
 
             return "force";
         }
@@ -353,7 +353,7 @@ export async function resolveUntrustedCommitInteractive(
         die("已取消应用");
     }
 
-    if (await confirm(`commit ${sha} 未签名。仍要只恢复非可执行数据吗?(不重载桌面,插件与 hooks 保持关闭)`)) {
+    if (await confirm(`commit ${sha} 未签名。仍要只恢复惰性数据吗?(不写启动代码,不重载桌面,插件与 hooks 保持关闭)`)) {
         log.warn(`强制应用 ${sha};跳过了签名检查`);
 
         return "force";

@@ -14,35 +14,147 @@ import { isFullSha } from "./trust";
 
 // 跨机 dotfiles 同步引擎:
 //   - push 侧:用户确认之后才创建缺失的远端 dotfiles 分支 → mise.sync → 硬校验冲突与远端包含 miseHead
-//   - apply 侧:预览只抓取,绝不推送;按 signedMiseHead 恢复。签名者未受信任时只写非可执行数据
+//   - apply 侧:预览只抓取,绝不推送;签名者未受信任时只写已知惰性数据
 
-/** 桌面会话会直接执行的配置根。签名者未受信任或 --no-exec 时整棵子树都不写入。 */
-const EXECUTABLE_DESKTOP_ROOTS = [
+/**
+ * 未受信任时可以写回的数据目录(默认 scope 里解析后不会当代码执行的部分)。
+ * 不在这张表上的路径一律不写,避免靠不断加长的黑名单漏掉新的启动脚本。
+ */
+const INERT_DATA_ROOTS = [
+    ".config/alacritty",
+    ".config/ghostty",
+    ".config/kitty",
+    ".config/foot",
+    ".config/btop",
+    ".config/lazygit",
+    ".config/qingjian",
+    ".config/fcitx5",
+    ".local/share/flatpak/overrides",
+    ".local/share/icons",
+    ".config/omarchy",
+] as const;
+
+/**
+ * 编辑器或 shell 在下次启动时会解释执行的目录,以及桌面会话会直接跑起来的配置。
+ * 这些路径即使落在某个惰性父目录下也不写。
+ */
+const STARTUP_CODE_ROOTS = [
+    ".config/nvim",
+    ".config/vim",
+    ".vim",
+    ".config/emacs",
+    ".emacs.d",
+    ".emacs",
+    ".config/kak",
+    ".config/fish",
+    ".config/nushell",
+    ".config/elvish",
+    ".config/xonsh",
     ".config/hypr",
     ".config/autostart",
     ".config/systemd",
     ".local/bin",
     ".local/share/applications",
     ".config/omarchy/hooks",
+    ".config/omarchy/bin",
 ] as const;
 
-const EXECUTABLE_DESKTOP_SUFFIXES = [".desktop", ".service", ".socket", ".timer", ".path", ".target", ".mount"] as const;
+/** 文件名本身就会被 shell 或编辑器在启动时 source / 执行。 */
+const STARTUP_CODE_BASENAMES = new Set([
+    ".bashrc",
+    ".bash_profile",
+    ".bash_login",
+    ".bash_logout",
+    ".profile",
+    ".zshrc",
+    ".zprofile",
+    ".zlogin",
+    ".zshenv",
+    ".zlogout",
+    ".kshrc",
+    ".mkshrc",
+    ".cshrc",
+    ".tcshrc",
+    ".vimrc",
+    ".gvimrc",
+    ".exrc",
+    ".emacs",
+    "init.lua",
+    "init.vim",
+    "init.el",
+    "config.fish",
+    "config.nu",
+    "env.nu",
+    "profile.ps1",
+    "hyprland.conf",
+    "hyprpaper.conf",
+    "hyprlock.conf",
+    "hypridle.conf",
+    "lazy-lock.json",
+]);
 
-/** 可执行桌面配置:执行位、桌面入口、用户服务,以及重载后会跑起来的合成器/自启动配置 */
-export function isExecutableDesktopRel(rel: string, mode?: string): boolean {
+/** 解释器会执行的扩展名。惰性目录里夹带的这类文件也不写。 */
+const STARTUP_CODE_EXTENSIONS = [
+    ".lua",
+    ".vim",
+    ".el",
+    ".elc",
+    ".sh",
+    ".bash",
+    ".zsh",
+    ".fish",
+    ".nu",
+    ".py",
+    ".pyw",
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".ts",
+    ".tsx",
+    ".jsx",
+    ".rb",
+    ".pl",
+    ".php",
+    ".kak",
+    ".ps1",
+    ".ksh",
+] as const;
+
+const DESKTOP_UNIT_SUFFIXES = [".desktop", ".service", ".socket", ".timer", ".path", ".target", ".mount"] as const;
+
+function pathIsUnder(rel: string, root: string): boolean {
+    return rel === root || rel.startsWith(`${root}/`);
+}
+
+/**
+ * 未受信任 / --no-exec / --force / [c] 时能否写入。
+ * 只允许已知惰性数据:普通 100644 文件,位于白名单目录,且不是编辑器、shell 或桌面会在启动时解释的代码。
+ */
+export function isInertRestoreRel(rel: string, mode?: string): boolean {
     if (mode !== undefined && mode !== "100644") {
-        return true;
+        return false;
     }
 
-    for (const root of EXECUTABLE_DESKTOP_ROOTS) {
-        if (rel === root || rel.startsWith(`${root}/`)) {
-            return true;
-        }
+    if (STARTUP_CODE_ROOTS.some((root) => pathIsUnder(rel, root))) {
+        return false;
     }
 
     const base = rel.split("/").pop() ?? "";
+    const lower = base.toLowerCase();
 
-    return EXECUTABLE_DESKTOP_SUFFIXES.some((suffix) => base.endsWith(suffix));
+    if (STARTUP_CODE_BASENAMES.has(base) || STARTUP_CODE_BASENAMES.has(lower)) {
+        return false;
+    }
+
+    if (STARTUP_CODE_EXTENSIONS.some((ext) => lower.endsWith(ext))) {
+        return false;
+    }
+
+    if (DESKTOP_UNIT_SUFFIXES.some((suffix) => lower.endsWith(suffix))) {
+        return false;
+    }
+
+    return INERT_DATA_ROOTS.some((root) => pathIsUnder(rel, root));
 }
 
 const HOME = homedir();
@@ -334,7 +446,7 @@ function extractVerifiedTree(commit: string, entries: readonly ScopeEntry[], wit
             continue;
         }
 
-        if (!withExec && isExecutableDesktopRel(rel, mode)) {
+        if (!withExec && !isInertRestoreRel(rel, mode)) {
             skippedExec++;
             continue;
         }
@@ -373,7 +485,7 @@ function extractVerifiedTree(commit: string, entries: readonly ScopeEntry[], wit
     log.info(`已从已校验快照原子写入 ${written} 个配置文件`);
 
     if (!withExec && skippedExec > 0) {
-        log.info(`已跳过 ${skippedExec} 个可执行桌面配置;可执行内容恢复需要可信签名`);
+        log.info(`已跳过 ${skippedExec} 个启动时会执行的配置;可执行内容恢复需要可信签名`);
     }
 
     if (withExec && mise.available()) {
@@ -407,9 +519,9 @@ export function restoreSignedSnapshot(snapshot: string | undefined, withExec: bo
 
     log.info(`按签名的 miseHead ${snapshot} 恢复文件`);
 
-    // 签名者未受信任或 --no-exec:禁止 mise pull/rollback,它们会整树写回可执行配置。
+    // 签名者未受信任或 --no-exec:禁止 mise pull/rollback,它们会整树写回启动代码。
     if (!withExec) {
-        log.info("只恢复非可执行数据,不重载桌面");
+        log.info("只恢复已知惰性数据,不写编辑器或 shell 的启动代码,不重载桌面");
 
         const entries = readScope(paths.scopeFile);
 

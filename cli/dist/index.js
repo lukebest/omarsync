@@ -1315,7 +1315,7 @@ async function resolveUntrustedCommitInteractive(mirror, sha, trustSignerFlag) {
     log.info(`提交: ${sha}`);
     log.info(`指纹: ${fp}`);
     const choice = await choose(
-      "请选择处理方式 [t=信任并完整应用 / c=仅应用非可执行配置 / n=取消]",
+      "请选择处理方式 [t=信任并完整应用 / c=仅应用惰性数据 / n=取消]",
       ["t", "c", "n"],
       "n"
     );
@@ -1325,12 +1325,12 @@ async function resolveUntrustedCommitInteractive(mirror, sha, trustSignerFlag) {
       return "trusted";
     }
     if (choice === "c") {
-      log.warn(`强制应用 ${sha};只恢复非可执行数据,不重载桌面`);
+      log.warn(`强制应用 ${sha};只恢复惰性数据,不写启动代码,不重载桌面`);
       return "force";
     }
     die("已取消应用");
   }
-  if (await confirm(`commit ${sha} 未签名。仍要只恢复非可执行数据吗?(不重载桌面,插件与 hooks 保持关闭)`)) {
+  if (await confirm(`commit ${sha} 未签名。仍要只恢复惰性数据吗?(不写启动代码,不重载桌面,插件与 hooks 保持关闭)`)) {
     log.warn(`强制应用 ${sha};跳过了签名检查`);
     return "force";
   }
@@ -2234,26 +2234,119 @@ function reconcile(entries) {
   }
 }
 
-const EXECUTABLE_DESKTOP_ROOTS = [
+const INERT_DATA_ROOTS = [
+  ".config/alacritty",
+  ".config/ghostty",
+  ".config/kitty",
+  ".config/foot",
+  ".config/btop",
+  ".config/lazygit",
+  ".config/qingjian",
+  ".config/fcitx5",
+  ".local/share/flatpak/overrides",
+  ".local/share/icons",
+  ".config/omarchy"
+];
+const STARTUP_CODE_ROOTS = [
+  ".config/nvim",
+  ".config/vim",
+  ".vim",
+  ".config/emacs",
+  ".emacs.d",
+  ".emacs",
+  ".config/kak",
+  ".config/fish",
+  ".config/nushell",
+  ".config/elvish",
+  ".config/xonsh",
   ".config/hypr",
   ".config/autostart",
   ".config/systemd",
   ".local/bin",
   ".local/share/applications",
-  ".config/omarchy/hooks"
+  ".config/omarchy/hooks",
+  ".config/omarchy/bin"
 ];
-const EXECUTABLE_DESKTOP_SUFFIXES = [".desktop", ".service", ".socket", ".timer", ".path", ".target", ".mount"];
-function isExecutableDesktopRel(rel, mode) {
+const STARTUP_CODE_BASENAMES = /* @__PURE__ */ new Set([
+  ".bashrc",
+  ".bash_profile",
+  ".bash_login",
+  ".bash_logout",
+  ".profile",
+  ".zshrc",
+  ".zprofile",
+  ".zlogin",
+  ".zshenv",
+  ".zlogout",
+  ".kshrc",
+  ".mkshrc",
+  ".cshrc",
+  ".tcshrc",
+  ".vimrc",
+  ".gvimrc",
+  ".exrc",
+  ".emacs",
+  "init.lua",
+  "init.vim",
+  "init.el",
+  "config.fish",
+  "config.nu",
+  "env.nu",
+  "profile.ps1",
+  "hyprland.conf",
+  "hyprpaper.conf",
+  "hyprlock.conf",
+  "hypridle.conf",
+  "lazy-lock.json"
+]);
+const STARTUP_CODE_EXTENSIONS = [
+  ".lua",
+  ".vim",
+  ".el",
+  ".elc",
+  ".sh",
+  ".bash",
+  ".zsh",
+  ".fish",
+  ".nu",
+  ".py",
+  ".pyw",
+  ".js",
+  ".mjs",
+  ".cjs",
+  ".ts",
+  ".tsx",
+  ".jsx",
+  ".rb",
+  ".pl",
+  ".php",
+  ".kak",
+  ".ps1",
+  ".ksh"
+];
+const DESKTOP_UNIT_SUFFIXES = [".desktop", ".service", ".socket", ".timer", ".path", ".target", ".mount"];
+function pathIsUnder(rel, root) {
+  return rel === root || rel.startsWith(`${root}/`);
+}
+function isInertRestoreRel(rel, mode) {
   if (mode !== void 0 && mode !== "100644") {
-    return true;
+    return false;
   }
-  for (const root of EXECUTABLE_DESKTOP_ROOTS) {
-    if (rel === root || rel.startsWith(`${root}/`)) {
-      return true;
-    }
+  if (STARTUP_CODE_ROOTS.some((root) => pathIsUnder(rel, root))) {
+    return false;
   }
   const base = rel.split("/").pop() ?? "";
-  return EXECUTABLE_DESKTOP_SUFFIXES.some((suffix) => base.endsWith(suffix));
+  const lower = base.toLowerCase();
+  if (STARTUP_CODE_BASENAMES.has(base) || STARTUP_CODE_BASENAMES.has(lower)) {
+    return false;
+  }
+  if (STARTUP_CODE_EXTENSIONS.some((ext) => lower.endsWith(ext))) {
+    return false;
+  }
+  if (DESKTOP_UNIT_SUFFIXES.some((suffix) => lower.endsWith(suffix))) {
+    return false;
+  }
+  return INERT_DATA_ROOTS.some((root) => pathIsUnder(rel, root));
 }
 const HOME$4 = homedir();
 function resolveGitBin() {
@@ -2451,7 +2544,7 @@ function extractVerifiedTree(commit, entries, withExec) {
     if (!scopeAllowsRel(entries, rel)) {
       continue;
     }
-    if (!withExec && isExecutableDesktopRel(rel, mode)) {
+    if (!withExec && !isInertRestoreRel(rel, mode)) {
       skippedExec++;
       continue;
     }
@@ -2479,7 +2572,7 @@ function extractVerifiedTree(commit, entries, withExec) {
   }
   log.info(`已从已校验快照原子写入 ${written} 个配置文件`);
   if (!withExec && skippedExec > 0) {
-    log.info(`已跳过 ${skippedExec} 个可执行桌面配置;可执行内容恢复需要可信签名`);
+    log.info(`已跳过 ${skippedExec} 个启动时会执行的配置;可执行内容恢复需要可信签名`);
   }
   if (withExec && available()) {
     save(`omarsync apply ${commit.slice(0, 7)}`);
@@ -2498,7 +2591,7 @@ function restoreSignedSnapshot(snapshot, withExec) {
   }
   log.info(`按签名的 miseHead ${snapshot} 恢复文件`);
   if (!withExec) {
-    log.info("只恢复非可执行数据,不重载桌面");
+    log.info("只恢复已知惰性数据,不写编辑器或 shell 的启动代码,不重载桌面");
     const entries2 = readScope(paths.scopeFile);
     if (entries2.length === 0) {
       log.warn(`本机 scope 为空(${paths.scopeFile});没有可恢复的文件`);
@@ -3513,7 +3606,7 @@ function applyMirror(mirror, withPackages, sha, withExec) {
     reloadDesktop();
   } else {
     log.info("已跳过桌面重载;可执行内容恢复需要可信签名");
-    warnings.push("未恢复可执行桌面配置,也未重载桌面");
+    warnings.push("未恢复可执行桌面配置和编辑器/shell 启动代码,也未重载桌面");
   }
   if (withPackages) {
     if (!installMissingPackages(mirror)) {
@@ -3655,8 +3748,8 @@ ${fileReview}
     log.info(`hook ${name}`);
   }
   if (!withExec) {
-    log.info("只恢复非可执行数据,不重载桌面");
-    log.info("插件、hooks、主题切换和可执行桌面配置会被跳过");
+    log.info("只恢复已知惰性数据,不重载桌面");
+    log.info("插件、hooks、主题切换、可执行桌面配置和编辑器/shell 启动代码会被跳过");
   }
 }
 
@@ -4023,12 +4116,12 @@ async function executeApply(options) {
   checkoutPinnedCommit(mirror, sha);
   let withExec = false;
   if (force || options.noExec === true) {
-    log.info("只恢复非可执行数据,不重载桌面;插件与 hooks 将被跳过");
+    log.info("只恢复惰性数据,不写编辑器/shell 启动代码,不重载桌面;插件与 hooks 将被跳过");
   } else if (commitIsTrusted(mirror, sha)) {
     withExec = true;
     log.ok(`已审阅签名 commit ${sha}`);
   } else {
-    log.info(`已审阅首个 commit ${sha};签名之前只恢复非可执行数据,不重载桌面`);
+    log.info(`已审阅首个 commit ${sha};签名之前只恢复惰性数据,不写启动代码,不重载桌面`);
   }
   if (available() && !fetchDotfilesForApply(void 0)) {
     die("mise 抓不到 dotfiles 分支,未应用任何内容");
@@ -4705,7 +4798,7 @@ async function executeSync() {
   log.ok("本机与远程仓库已完全同步,无需操作");
 }
 
-const cli = createCli("omarsync", "2.1.1", "Omarchy 多机配置点对点同步工具(推前存检查点,拉后先审阅再应用)");
+const cli = createCli("omarsync", "2.1.2", "Omarchy 多机配置点对点同步工具(推前存检查点,拉后先审阅再应用)");
 cli.addCommand({
   name: "status",
   description: "显示同步状态(支持 --json 与 --local 秒级本地扫描)",
@@ -4808,7 +4901,7 @@ cli.addCommand({
 });
 cli.addCommand({
   name: "apply",
-  description: "审阅自上次应用以来的全部更改,确认后才写入(终端可省略 --commit 自动选最新)。签名者未受信任或 --no-exec 时只恢复非可执行数据,且不重载桌面",
+  description: "审阅自上次应用以来的全部更改,确认后才写入(终端可省略 --commit 自动选最新)。签名者未受信任或 --no-exec 时只恢复惰性数据,不写编辑器/shell 启动代码,且不重载桌面",
   options: [
     {
       name: "commit",
@@ -4823,7 +4916,7 @@ cli.addCommand({
     {
       name: "no-exec",
       type: Boolean,
-      description: "只恢复非可执行数据,不重载桌面,不装插件、不跑钩子"
+      description: "只恢复惰性数据,不写编辑器/shell 启动代码,不重载桌面,不装插件、不跑钩子"
     },
     {
       name: "trust-signer",

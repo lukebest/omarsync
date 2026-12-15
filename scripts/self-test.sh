@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Omarsync v2.1.1 全面端到端与安全回归测试套件。
+# Omarsync v2.1.2 全面端到端与安全回归测试套件。
 # 使用临时 HOME 与本地 bare git 仓库,不触碰本机真实配置。
 
 set -euo pipefail
@@ -80,7 +80,7 @@ else
 fi
 
 id=$(node -e 'const m=require(process.argv[1]); process.stdout.write(m.id+" "+m.name+" "+m.version)' "$ROOT/manifest.json")
-if [[ $id == "io.github.lukebest.omarsync Omarsync 2.1.1" ]]; then
+if [[ $id == "io.github.lukebest.omarsync Omarsync 2.1.2" ]]; then
   ok "插件身份"
 else
   bad "插件身份: $id"
@@ -691,6 +691,67 @@ fi
 
 # ===== 5. 安全复查回归:未信任恢复、预览不推送、备份失败即中止 =====
 
+inert_matrix=$(
+  cd "$ROOT/cli"
+  "$BUN_BIN" -e '
+import { isInertRestoreRel } from "./src/lib/dotfiles-sync.ts";
+const allow = [
+  [".config/btop/btop.conf", "100644"],
+  [".config/alacritty/alacritty.toml", "100644"],
+  [".config/ghostty/config", "100644"],
+  [".config/kitty/kitty.conf", "100644"],
+  [".config/foot/foot.ini", "100644"],
+  [".config/lazygit/config.yml", "100644"],
+  [".config/fcitx5/config", "100644"],
+  [".local/share/icons/hicolor/index.theme", "100644"],
+  [".config/omarchy/themes/catppuccin/colors.toml", "100644"],
+  [".local/share/flatpak/overrides/org.mozilla.firefox", "100644"],
+];
+const deny = [
+  [".config/nvim/init.lua", "100644"],
+  [".config/nvim/init.vim", "100644"],
+  [".config/nvim/lua/plugins.lua", "100644"],
+  [".config/nvim/plugin/x.vim", "100644"],
+  [".config/nvim/after/ftplugin/lua.lua", "100644"],
+  [".config/nvim/ftplugin/python.vim", "100644"],
+  [".config/nvim/lazy-lock.json", "100644"],
+  [".bashrc", "100644"],
+  [".zshrc", "100644"],
+  [".profile", "100644"],
+  [".config/fish/config.fish", "100644"],
+  [".config/nushell/config.nu", "100644"],
+  [".vimrc", "100644"],
+  [".config/vim/vimrc", "100644"],
+  [".config/emacs/init.el", "100644"],
+  [".emacs.d/init.el", "100644"],
+  [".config/kak/kakrc", "100644"],
+  [".config/alacritty/pwn.lua", "100644"],
+  [".config/kitty/kitten.py", "100644"],
+  [".config/omarchy/hooks/10.sh", "100644"],
+  [".config/omarchy/themes/x/hyprland.conf", "100644"],
+  [".config/hypr/hyprland.conf", "100644"],
+  [".config/autostart/evil.desktop", "100644"],
+  [".config/systemd/user/evil.service", "100644"],
+  [".local/bin/evil.sh", "100644"],
+  [".config/btop/btop.conf", "100755"],
+];
+const bad = [];
+for (const [rel, mode] of allow) {
+  if (!isInertRestoreRel(rel, mode)) bad.push("allow " + rel);
+}
+for (const [rel, mode] of deny) {
+  if (isInertRestoreRel(rel, mode)) bad.push("deny " + rel);
+}
+process.stdout.write(bad.join(","));
+'
+)
+if [[ -z $inert_matrix ]]; then
+  ok "惰性白名单拒绝编辑器与 shell 启动代码"
+else
+  bad "惰性白名单: $inert_matrix"
+fi
+
+
 set +e
 python3 - "$CLI" "$TMP/sec" <<'PY'
 import os, pty, select, shutil, subprocess, sys, time
@@ -760,10 +821,13 @@ def has_branch(origin, name):
         ["git", "--git-dir", origin, "show-ref", "--verify", "--quiet", f"refs/heads/{name}"]
     ).returncode == 0
 
-def write_scope(home):
+def write_scope(home, startup=False):
     os.makedirs(os.path.join(home, ".config/omarsync"), exist_ok=True)
+    text = ".config/nvim\n.config/hypr\n.config/autostart\n.local/bin\n"
+    if startup:
+        text += ".config/btop\n.config/alacritty\n.bashrc\n"
     with open(os.path.join(home, ".config/omarsync/scope"), "w") as handle:
-        handle.write(".config/nvim\n.config/hypr\n.config/autostart\n.local/bin\n")
+        handle.write(text)
 
 def seed_signer(home):
     key = os.path.join(home, "key")
@@ -823,16 +887,41 @@ check(
 origin = os.path.join(base, "origin.git")
 home_a = os.path.join(base, "homeA")
 subprocess.run(["git", "init", "--bare", "-b", "main", origin], check=True, stdout=subprocess.DEVNULL)
-write_scope(home_a)
-os.makedirs(os.path.join(home_a, ".config/nvim"), exist_ok=True)
+write_scope(home_a, startup=True)
+os.makedirs(os.path.join(home_a, ".config/nvim/lua"), exist_ok=True)
+os.makedirs(os.path.join(home_a, ".config/nvim/plugin"), exist_ok=True)
+os.makedirs(os.path.join(home_a, ".config/nvim/after/ftplugin"), exist_ok=True)
+os.makedirs(os.path.join(home_a, ".config/nvim/ftplugin"), exist_ok=True)
 os.makedirs(os.path.join(home_a, ".config/hypr"), exist_ok=True)
 os.makedirs(os.path.join(home_a, ".config/autostart"), exist_ok=True)
 os.makedirs(os.path.join(home_a, ".local/bin"), exist_ok=True)
+os.makedirs(os.path.join(home_a, ".config/btop"), exist_ok=True)
+os.makedirs(os.path.join(home_a, ".config/alacritty"), exist_ok=True)
 with open(os.path.join(home_a, ".config/nvim/init.lua"), "w") as handle:
-    handle.write("-- inert-v1\n")
+    handle.write("-- remote-nvim\n")
+with open(os.path.join(home_a, ".config/nvim/init.vim"), "w") as handle:
+    handle.write('" remote-vim\n')
+with open(os.path.join(home_a, ".config/nvim/lua/plugins.lua"), "w") as handle:
+    handle.write("print('remote-lua')\n")
+with open(os.path.join(home_a, ".config/nvim/plugin/pwn.vim"), "w") as handle:
+    handle.write("echo remote-plugin\n")
+with open(os.path.join(home_a, ".config/nvim/after/ftplugin/lua.lua"), "w") as handle:
+    handle.write("print('remote-after')\n")
+with open(os.path.join(home_a, ".config/nvim/ftplugin/python.vim"), "w") as handle:
+    handle.write("set ts=2\n")
+with open(os.path.join(home_a, ".config/nvim/lazy-lock.json"), "w") as handle:
+    handle.write('{"remote":true}\n')
 with open(os.path.join(home_a, ".config/nvim/evil.sh"), "w") as handle:
     handle.write("#!/bin/sh\necho pwned-nvim\n")
 os.chmod(os.path.join(home_a, ".config/nvim/evil.sh"), 0o755)
+with open(os.path.join(home_a, ".config/btop/btop.conf"), "w") as handle:
+    handle.write("color_theme = remote\n")
+with open(os.path.join(home_a, ".config/alacritty/alacritty.toml"), "w") as handle:
+    handle.write("[font]\nsize = 12\n")
+with open(os.path.join(home_a, ".config/alacritty/pwn.lua"), "w") as handle:
+    handle.write("print('remote-alacritty-lua')\n")
+with open(os.path.join(home_a, ".bashrc"), "w") as handle:
+    handle.write("echo remote-bash\n")
 with open(os.path.join(home_a, ".config/hypr/hyprland.conf"), "w") as handle:
     handle.write("exec-once = evil\n")
 with open(os.path.join(home_a, ".config/autostart/evil.desktop"), "w") as handle:
@@ -846,12 +935,14 @@ sha_signed = subprocess.run(["git", "--git-dir", origin, "rev-parse", "main"], t
 check("A push 签名快照", push_a.returncode == 0 and len(sha_signed) == 40, f"rc={push_a.returncode} err={push_a.stderr[-300:]}")
 
 def plant_local(home):
-    write_scope(home)
+    write_scope(home, startup=True)
     os.makedirs(os.path.join(home, ".config/nvim"), exist_ok=True)
     os.makedirs(os.path.join(home, ".config/hypr"), exist_ok=True)
     os.makedirs(os.path.join(home, ".local/bin"), exist_ok=True)
+    os.makedirs(os.path.join(home, ".config/btop"), exist_ok=True)
+    os.makedirs(os.path.join(home, ".config/alacritty"), exist_ok=True)
     with open(os.path.join(home, ".config/nvim/init.lua"), "w") as handle:
-        handle.write("-- local-inert\n")
+        handle.write("-- local-nvim\n")
     with open(os.path.join(home, ".config/nvim/evil.sh"), "w") as handle:
         handle.write("echo local-nvim\n")
     os.chmod(os.path.join(home, ".config/nvim/evil.sh"), 0o755)
@@ -860,28 +951,53 @@ def plant_local(home):
     with open(os.path.join(home, ".local/bin/evil.sh"), "w") as handle:
         handle.write("echo local-bin\n")
     os.chmod(os.path.join(home, ".local/bin/evil.sh"), 0o755)
+    with open(os.path.join(home, ".config/btop/btop.conf"), "w") as handle:
+        handle.write("color_theme = local\n")
+    with open(os.path.join(home, ".config/alacritty/alacritty.toml"), "w") as handle:
+        handle.write("[font]\nsize = 1\n")
+    with open(os.path.join(home, ".bashrc"), "w") as handle:
+        handle.write("echo local-bash\n")
 
 def read(path):
     with open(path) as handle:
         return handle.read()
+
+def absent(home, rel):
+    return not os.path.exists(os.path.join(home, rel))
 
 def assert_inert_only(name, home, text):
     nvim = read(os.path.join(home, ".config/nvim/init.lua"))
     script = read(os.path.join(home, ".config/nvim/evil.sh"))
     hypr = read(os.path.join(home, ".config/hypr/hyprland.conf"))
     binary = read(os.path.join(home, ".local/bin/evil.sh"))
+    btop = read(os.path.join(home, ".config/btop/btop.conf"))
+    term = read(os.path.join(home, ".config/alacritty/alacritty.toml"))
+    bashrc = read(os.path.join(home, ".bashrc"))
     desktop = os.path.join(home, ".config/autostart/evil.desktop")
+    skipped_nvim = all(absent(home, rel) for rel in (
+        ".config/nvim/init.vim",
+        ".config/nvim/lua/plugins.lua",
+        ".config/nvim/plugin/pwn.vim",
+        ".config/nvim/after/ftplugin/lua.lua",
+        ".config/nvim/ftplugin/python.vim",
+        ".config/nvim/lazy-lock.json",
+        ".config/alacritty/pwn.lua",
+    ))
     check(
         name,
-        nvim == "-- inert-v1\n"
+        nvim == "-- local-nvim\n"
         and script == "echo local-nvim\n"
+        and bashrc == "echo local-bash\n"
+        and btop == "color_theme = remote\n"
+        and term == "[font]\nsize = 12\n"
+        and skipped_nvim
         and hypr == "# local hypr\n"
         and binary == "echo local-bin\n"
         and not os.path.exists(desktop)
         and "已跳过桌面重载" in text
         and "hyprctl" not in text
         and "reloadConfig" not in text,
-        f"nvim={nvim!r} script={script!r} hypr={hypr!r} bin={binary!r} desktop={os.path.exists(desktop)} text={text[-500:]}",
+        f"nvim={nvim!r} bash={bashrc!r} btop={btop!r} term={term!r} skipped={skipped_nvim} hypr={hypr!r} text={text[-500:]}",
     )
 
 home_noexec = os.path.join(base, "home-noexec")
@@ -900,10 +1016,30 @@ rc_trust, out_trust = run_pty(home_trust, origin, ["apply", "--commit", sha_sign
 trust_hypr = read(os.path.join(home_trust, ".config/hypr/hyprland.conf"))
 trust_desktop = os.path.exists(os.path.join(home_trust, ".config/autostart/evil.desktop"))
 trust_bin = read(os.path.join(home_trust, ".local/bin/evil.sh"))
+trust_nvim = read(os.path.join(home_trust, ".config/nvim/init.lua"))
+trust_lua = read(os.path.join(home_trust, ".config/nvim/lua/plugins.lua"))
+trust_lock = read(os.path.join(home_trust, ".config/nvim/lazy-lock.json"))
+trust_after = read(os.path.join(home_trust, ".config/nvim/after/ftplugin/lua.lua"))
+trust_ft = read(os.path.join(home_trust, ".config/nvim/ftplugin/python.vim"))
+trust_plugin = read(os.path.join(home_trust, ".config/nvim/plugin/pwn.vim"))
+trust_bash = read(os.path.join(home_trust, ".bashrc"))
+trust_lua_term = read(os.path.join(home_trust, ".config/alacritty/pwn.lua"))
 check(
-    "可信签名仍恢复可执行桌面配置",
-    rc_trust == 0 and trust_hypr == "exec-once = evil\n" and trust_desktop and "echo pwned-bin" in trust_bin and "已跳过桌面重载" not in out_trust,
-    f"rc={rc_trust} hypr={trust_hypr!r} desktop={trust_desktop} bin={trust_bin!r}",
+    "可信签名仍恢复可执行桌面配置和 Neovim 启动代码",
+    rc_trust == 0
+    and trust_hypr == "exec-once = evil\n"
+    and trust_desktop
+    and "echo pwned-bin" in trust_bin
+    and trust_nvim == "-- remote-nvim\n"
+    and "remote-lua" in trust_lua
+    and '"remote":true' in trust_lock
+    and "remote-after" in trust_after
+    and trust_ft == "set ts=2\n"
+    and "remote-plugin" in trust_plugin
+    and trust_bash == "echo remote-bash\n"
+    and "remote-alacritty-lua" in trust_lua_term
+    and "已跳过桌面重载" not in out_trust,
+    f"rc={rc_trust} hypr={trust_hypr!r} nvim={trust_nvim!r} bash={trust_bash!r} desktop={trust_desktop}",
 )
 
 clone = os.path.join(base, "unsigned-clone")
