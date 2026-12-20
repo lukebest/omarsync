@@ -330,7 +330,7 @@ export function applyMirror(mirror: string, withPackages: boolean, sha: string, 
         reloadDesktop();
     } else {
         log.info("已跳过桌面重载;可执行内容恢复需要可信签名");
-        warnings.push("未恢复可执行桌面配置,也未重载桌面");
+        warnings.push("未恢复可执行桌面配置和编辑器/shell 启动代码,也未重载桌面");
     }
 
     if (withPackages) {
@@ -518,7 +518,7 @@ export function previewApply(mirror: string, sha: string, withExec: boolean, met
     }
 
     if (!withExec) {
-        log.info("只恢复非可执行数据,不重载桌面");
-        log.info("插件、hooks、主题切换和可执行桌面配置会被跳过");
+        log.info("只恢复已知惰性数据,不重载桌面");
+        log.info("插件、hooks、主题切换、可执行桌面配置和编辑器/shell 启动代码会被跳过");
     }
 }
